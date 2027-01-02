@@ -1,0 +1,946 @@
+///|
+/// Generates `pub let x0 : Gpr = ...` through `x30`, plus `xzr` and `sp`,
+/// validating register indices in `0..=32` with zero duplicates.
+#graft.decl_elab("a64_gpr_consts")
+pub fn elab_a64_gpr_consts(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "a64_gpr_consts")
+  let raw = raw_body.trim().to_owned()
+  guard parse_pos_int(raw) is Some(count) else {
+    raise fail_isa(
+      "@isa_gen.a64_gpr_consts! expects GPR count (e.g. `31` for x0..x30)",
+      span,
+    )
+  }
+  if count < 1 || count > 31 {
+    raise fail_isa(
+      "@isa_gen.a64_gpr_consts! count \{count} out of architectural range 1..=31",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for i in 0..<count {
+    let reg_id = raw_id("x\{i}")
+    let idx : UInt32 = i.reinterpret_as_uint()
+    items.push(@graft.quote! { pub let $reg_id : Gpr = { index: $idx, } })
+  }
+  items.push(@graft.quote! { pub let xzr : Gpr = { index: 31U, } })
+  items.push(@graft.quote! { pub let sp : Gpr = { index: 32U, } })
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="a64_gpr_consts (x0..x\{count - 1}, xzr, sp)",
+  )
+}
+
+///|
+/// Generates a coded ISA enum (`Cond` or `Shift`) with `code()`, optional
+/// `from_code()`, optional `invert()` (XOR bit 0), and `name()` from a single
+/// declarative table, validating bitwidth, uniqueness, and completeness.
+///
+/// Header entry: `header: Name, bits, flags;` where flags contains `+from_code`,
+/// `+invert`, `+pub_name`, `+priv_cond_name`.
+/// Variant entries: `Variant: code, mnemonic;`
+#graft.decl_elab("enum_table")
+pub fn elab_enum_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "enum_table")
+  let entries = parse_entries(raw_body)
+  if entries.length() < 2 {
+    raise fail_isa(
+      "@isa_gen.enum_table! requires a header entry and at least one variant entry",
+      span,
+    )
+  }
+  guard split_colon(entries[0]) is Some(#(head = hkind, tail = hbody)) &&
+    hkind == "header" else {
+    raise fail_isa(
+      "@isa_gen.enum_table! first entry must be `header: EnumName, bits, flags;`",
+      span,
+    )
+  }
+  let hargs = split_csv(hbody)
+  if hargs.length() != 3 {
+    raise fail_isa(
+      "@isa_gen.enum_table! header expects `EnumName, bits, flags`",
+      span,
+    )
+  }
+  let enum_name = hargs[0]
+  guard parse_u32_lit(hargs[1]) is Some(bits) && bits >= 1U && bits <= 8U else {
+    raise fail_isa(
+      "@isa_gen.enum_table! invalid bit width '\{hargs[1]}' (expected 1..=8)",
+      span,
+    )
+  }
+  let flag_set = parse_flag_set(
+    hargs[2],
+    ["from_code", "invert", "pub_name", "priv_cond_name", "hash"],
+    true,
+    "@isa_gen.enum_table! '\{enum_name}'",
+    span,
+  )
+  let want_from_code = flag_set.get("from_code") is Some(_)
+  let want_invert = flag_set.get("invert") is Some(_)
+  let want_pub_name = flag_set.get("pub_name") is Some(_)
+  let want_priv_cond_name = flag_set.get("priv_cond_name") is Some(_)
+  let want_hash = flag_set.get("hash") is Some(_)
+  let max_code = (1U << bits.reinterpret_as_int()) - 1U
+  let variants : Array[(String, UInt32, String)] = []
+  let seen_codes : Map[UInt32, String] = Map([])
+  let seen_names : Map[String, Bool] = Map([])
+  for idx in 1..<entries.length() {
+    guard split_colon(entries[idx]) is Some(
+      #(head = vname, tail = vbody)
+    ) else {
+      raise fail_isa(
+        "@isa_gen.enum_table! missing ':' in entry '\{entries[idx]}'",
+        span,
+      )
+    }
+    let vargs = split_csv(vbody)
+    if vargs.length() != 2 {
+      raise fail_isa(
+        "@isa_gen.enum_table! variant '\{vname}' expects `code, mnemonic`",
+        span,
+      )
+    }
+    guard parse_u32_lit(vargs[0]) is Some(code) else {
+      raise fail_isa(
+        "@isa_gen.enum_table! invalid code '\{vargs[0]}' for variant '\{vname}'",
+        span,
+      )
+    }
+    if code > max_code {
+      raise fail_isa(
+        "@isa_gen.enum_table! code \{code} for '\{enum_name}::\{vname}' exceeds \{bits}-bit max (\{max_code})",
+        span,
+      )
+    }
+    if seen_codes.get(code) is Some(prev) {
+      raise fail_isa(
+        "@isa_gen.enum_table! duplicate code \{code} on '\{vname}' (already assigned to '\{prev}')",
+        span,
+      )
+    }
+    if seen_names.get(vname) is Some(_) {
+      raise fail_isa("@isa_gen.enum_table! duplicate variant '\{vname}'", span)
+    }
+    seen_codes[code] = vname
+    seen_names[vname] = true
+    variants.push((vname, code, vargs[1]))
+  }
+  let inv_pairs : Array[(String, String)] = []
+  if want_invert {
+    for v in variants {
+      let inv_code = v.1 ^ 1U
+      guard seen_codes.get(inv_code) is Some(inv_name) else {
+        raise fail_isa(
+          "@isa_gen.enum_table! invert for '\{v.0}' (code \{v.1}) requires partner code \{inv_code}",
+          span,
+        )
+      }
+      inv_pairs.push((v.0, inv_name))
+    }
+  }
+  let enum_id = raw_id(enum_name)
+  let variant_ids : Array[@elab.Ident] = []
+  for v in variants {
+    variant_ids.push(raw_id(v.0))
+  }
+  let items : Array[@elab.Quote] = []
+  items.push(
+    if want_hash {
+      @graft.quote! {
+        #derive(Debug, Eq, Hash)
+        pub(all) enum $enum_id {
+          $*(variant_ids, "\n  ")
+        }
+      }
+    } else {
+      @graft.quote! {
+        #derive(Debug, Eq)
+        pub(all) enum $enum_id {
+          $*(variant_ids, "\n  ")
+        }
+      }
+    },
+  )
+  let code_arms : Array[@elab.Quote] = []
+  for v in variants {
+    let vid = raw_id(v.0)
+    let code : UInt32 = v.1
+    code_arms.push(@graft.quote! { $vid => $code })
+  }
+  items.push(
+    @graft.quote! {
+      pub fn $enum_id::code(self : $enum_id) -> UInt32 {
+        match self {
+          $*(code_arms, "\n    ")
+        }
+      }
+    },
+  )
+  if want_from_code {
+    let last_idx = variants.length() - 1
+    let from_arms : Array[@elab.Quote] = []
+    for i, v in variants {
+      let vid = raw_id(v.0)
+      let code : UInt32 = v.1
+      if i == last_idx {
+        from_arms.push(@graft.quote! { _ => $vid })
+      } else {
+        from_arms.push(@graft.quote! { $code => $vid })
+      }
+    }
+    items.push(
+      @graft.quote! {
+        pub fn $enum_id::from_code(code : UInt32) -> $enum_id {
+          match code & $max_code {
+            $*(from_arms, "\n    ")
+          }
+        }
+      },
+    )
+  }
+  if want_invert {
+    let inv_arms : Array[@elab.Quote] = []
+    for p in inv_pairs {
+      let src_id = raw_id(p.0)
+      let dst_id = raw_id(p.1)
+      inv_arms.push(@graft.quote! { $src_id => $dst_id })
+    }
+    items.push(
+      @graft.quote! {
+        pub fn $enum_id::invert(self : $enum_id) -> $enum_id {
+          match self {
+            $*(inv_arms, "\n    ")
+          }
+        }
+      },
+    )
+  }
+  if want_pub_name {
+    let name_arms : Array[@elab.Quote] = []
+    for v in variants {
+      let vid = raw_id(v.0)
+      let mn_lit = @elab.Lit::str(v.2)
+      name_arms.push(@graft.quote! { $vid => $mn_lit })
+    }
+    items.push(
+      @graft.quote! {
+        pub fn $enum_id::name(self : $enum_id) -> String {
+          match self {
+            $*(name_arms, "\n    ")
+          }
+        }
+      },
+    )
+  }
+  if want_priv_cond_name {
+    let last_idx = variants.length() - 1
+    let mask_i : Int32 = max_code.reinterpret_as_int()
+    let cond_arms : Array[@elab.Quote] = []
+    for i, v in variants {
+      let code_i : Int32 = v.1.reinterpret_as_int()
+      let mn_lit = @elab.Lit::str(v.2)
+      if i == last_idx {
+        cond_arms.push(@graft.quote! { _ => $mn_lit })
+      } else {
+        cond_arms.push(@graft.quote! { $code_i => $mn_lit })
+      }
+    }
+    items.push(
+      @graft.quote! {
+        fn cond_name(cc : Int32) -> String {
+          match cc & $mask_i {
+            $*(cond_arms, "\n    ")
+          }
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="enum_table \{enum_name} (\{variants.length()} variants, \{bits}-bit)",
+  )
+}
+
+///|
+/// Generates x86-64 `pub let rax..r15`, `Gpr::{name, name32, name8}`, and
+/// package-internal `gpr64_name`/`gpr32_name`/`gpr8_name` from one 16-entry
+/// table, validating indices 0..=15 with zero duplicates.
+///
+/// Entry format: `index: name64, name32, name8;`
+#graft.decl_elab("x64_gpr_table")
+pub fn elab_x64_gpr_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "x64_gpr_table")
+  let entries = parse_entries(raw_body)
+  if entries.length() != 16 {
+    raise fail_isa(
+      "@isa_gen.x64_gpr_table! expects exactly 16 GPR entries (0..15), got \{entries.length()}",
+      span,
+    )
+  }
+  let regs : Array[(UInt32, String, String, String)] = []
+  let seen : Map[UInt32, String] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = idx_s, tail = rhs)) else {
+      raise fail_isa("@isa_gen.x64_gpr_table! missing ':' in '\{entry}'", span)
+    }
+    guard parse_u32_lit(idx_s) is Some(idx) && idx <= 15U else {
+      raise fail_isa(
+        "@isa_gen.x64_gpr_table! index '\{idx_s}' out of range 0..=15",
+        span,
+      )
+    }
+    let cols = split_csv(rhs)
+    if cols.length() != 3 {
+      raise fail_isa(
+        "@isa_gen.x64_gpr_table! entry '\{entry}' expects `name64, name32, name8`",
+        span,
+      )
+    }
+    if seen.get(idx) is Some(prev) {
+      raise fail_isa(
+        "@isa_gen.x64_gpr_table! duplicate register index \{idx} ('\{cols[0]}' collides with '\{prev}')",
+        span,
+      )
+    }
+    seen[idx] = cols[0]
+    regs.push((idx, cols[0], cols[1], cols[2]))
+  }
+  let last_idx = regs.length() - 1
+  let items : Array[@elab.Quote] = []
+  fn emit_gpr_method(
+    method_name : String,
+    pick : ((UInt32, String, String, String)) -> String,
+  ) -> Unit {
+    let meth_id = raw_id(method_name)
+    let arms : Array[@elab.Quote] = []
+    for i, r in regs {
+      let idx : UInt32 = r.0
+      let name_lit = @elab.Lit::str(pick(r))
+      if i == last_idx {
+        arms.push(@graft.quote! { _ => $name_lit })
+      } else {
+        arms.push(@graft.quote! { $idx => $name_lit })
+      }
+    }
+    items.push(
+      @graft.quote! {
+        pub fn Gpr::$meth_id(self : Gpr) -> String {
+          match self.index & 0xFU {
+            $*(arms, "\n    ")
+          }
+        }
+      },
+    )
+  }
+  fn emit_gpr_helper(
+    fn_name : String,
+    pick : ((UInt32, String, String, String)) -> String,
+  ) -> Unit {
+    let fn_id = raw_id(fn_name)
+    let arms : Array[@elab.Quote] = []
+    for i, r in regs {
+      let idx : Int32 = r.0.reinterpret_as_int()
+      let name_lit = @elab.Lit::str(pick(r))
+      if i == last_idx {
+        arms.push(@graft.quote! { _ => $name_lit })
+      } else {
+        arms.push(@graft.quote! { $idx => $name_lit })
+      }
+    }
+    items.push(
+      @graft.quote! {
+        fn $fn_id(idx : Int32) -> String {
+          match idx & 15 {
+            $*(arms, "\n    ")
+          }
+        }
+      },
+    )
+  }
+  emit_gpr_method("name", fn(r) { r.1 })
+  emit_gpr_method("name32", fn(r) { r.2 })
+  emit_gpr_method("name8", fn(r) { r.3 })
+  emit_gpr_helper("gpr64_name", fn(r) { r.1 })
+  emit_gpr_helper("gpr32_name", fn(r) { r.2 })
+  emit_gpr_helper("gpr8_name", fn(r) { r.3 })
+  for r in regs {
+    let reg_id = raw_id(r.1)
+    let idx : UInt32 = r.0
+    items.push(@graft.quote! { pub let $reg_id : Gpr = { index: $idx, } })
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="x64_gpr_table (16 GPRs, 64/32/8-bit tables)",
+  )
+}
+
+///|
+/// Generates validated signed-word-displacement AArch64 relocation patchers for
+/// `asm/label.gmbt`, statically checking bitfield width, shift, and clear-mask
+/// disjointness at compile time.
+///
+/// Entry format: `fn_name: bits, field_shift, clear_mask_hex;`
+#graft.decl_elab("fixup_patchers")
+pub fn elab_fixup_patchers(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "fixup_patchers")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa("@isa_gen.fixup_patchers! requires at least one entry", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let seen : Map[String, Bool] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = fname, tail = rhs)) else {
+      raise fail_isa("@isa_gen.fixup_patchers! missing ':' in '\{entry}'", span)
+    }
+    if seen.get(fname) is Some(_) {
+      raise fail_isa(
+        "@isa_gen.fixup_patchers! duplicate patcher '\{fname}'",
+        span,
+      )
+    }
+    seen[fname] = true
+    let args = split_csv(rhs)
+    if args.length() != 3 {
+      raise fail_isa(
+        "@isa_gen.fixup_patchers! '\{fname}' expects `bits, field_shift, clear_mask`",
+        span,
+      )
+    }
+    guard parse_u32_lit(args[0]) is Some(bits_u) &&
+      bits_u >= 2U &&
+      bits_u <= 28U else {
+      raise fail_isa(
+        "@isa_gen.fixup_patchers! '\{fname}' invalid bit width '\{args[0]}' (expected 2..=28)",
+        span,
+      )
+    }
+    guard parse_u32_lit(args[1]) is Some(shift_u) &&
+      shift_u + bits_u <= 32U else {
+      raise fail_isa(
+        "@isa_gen.fixup_patchers! '\{fname}' bitfield [\{args[1]} + \{args[0]}] exceeds 32-bit word",
+        span,
+      )
+    }
+    guard parse_u32_lit(args[2]) is Some(clear_mask) else {
+      raise fail_isa(
+        "@isa_gen.fixup_patchers! '\{fname}' invalid clear mask '\{args[2]}'",
+        span,
+      )
+    }
+    let bits : Int32 = bits_u.reinterpret_as_int()
+    let shift : Int32 = shift_u.reinterpret_as_int()
+    let field_mask = ((1U << bits) - 1U) << shift
+    if check_mask_disjoint(clear_mask, field_mask) is Some(ov) {
+      raise fail_isa(
+        "@isa_gen.fixup_patchers! '\{fname}' clear_mask \{fmt_u32_hex(clear_mask)} overlaps field mask \{fmt_u32_hex(field_mask)} at \{fmt_u32_hex(ov)}",
+        span,
+        note="clear_mask must zero out every bit belonging to the patched immediate field",
+      )
+    }
+    let fn_id = raw_id(fname)
+    let min_val : Int32 = -(1 << (bits - 1))
+    let max_val : Int32 = (1 << (bits - 1)) - 1
+    let raw_mask : UInt32 = (1U << bits) - 1U
+    let patched : @elab.Quote = if shift == 0 {
+      @graft.quote! { (imm.reinterpret_as_uint() & $raw_mask) }
+    } else {
+      @graft.quote! { ((imm.reinterpret_as_uint() & $raw_mask) << $shift) }
+    }
+    items.push(
+      @graft.quote! {
+        fn $fn_id(buf : CodeBuf, offset : Int32, target : Int32) -> Unit raise AsmError {
+          let byte_delta = target - offset
+          if (byte_delta & 3) != 0 {
+            raise BranchOutOfRange(offset)
+          }
+          let imm = byte_delta >> 2
+          if imm < $min_val || imm > $max_val {
+            raise BranchOutOfRange(offset)
+          }
+          let word = buf.get_u32_le(offset) & $clear_mask
+          buf.patch_u32_le(offset, word | $patched)
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="fixup_patchers (\{entries.length()} validated 32-bit patchers)",
+  )
+}
+
+///|
+/// Generates unrolled little-endian `CodeBuf` `emit_*_le`, `patch_*_le`, and
+/// `get_*_le` methods from a single declarative width table, validating byte
+/// widths (2, 4, or 8) and value type compatibility at compile time.
+///
+/// Entry format: `suffix: bytes, ValType, flags;` where flags combines `emit`, `patch`, `get`.
+#graft.decl_elab("le_codec")
+pub fn elab_le_codec(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "le_codec")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa("@isa_gen.le_codec! requires at least one width entry", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let seen : Map[String, Bool] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = suffix, tail = rhs)) else {
+      raise fail_isa("@isa_gen.le_codec! missing ':' in '\{entry}'", span)
+    }
+    if seen.get(suffix) is Some(_) {
+      raise fail_isa("@isa_gen.le_codec! duplicate codec '\{suffix}'", span)
+    }
+    seen[suffix] = true
+    let args = split_csv(rhs)
+    if args.length() != 3 {
+      raise fail_isa(
+        "@isa_gen.le_codec! '\{suffix}' expects `bytes(2|4|8), ValType(UInt32|UInt64), flags`",
+        span,
+      )
+    }
+    guard parse_u32_lit(args[0]) is Some(nbytes_u) &&
+      (nbytes_u == 2U || nbytes_u == 4U || nbytes_u == 8U) else {
+      raise fail_isa(
+        "@isa_gen.le_codec! '\{suffix}' invalid byte width '\{args[0]}' (expected 2, 4, or 8)",
+        span,
+      )
+    }
+    let nbytes = nbytes_u.reinterpret_as_int()
+    let val_ty = args[1]
+    if val_ty != "UInt32" && val_ty != "UInt64" {
+      raise fail_isa(
+        "@isa_gen.le_codec! '\{suffix}' val type must be UInt32 or UInt64, got '\{val_ty}'",
+        span,
+      )
+    }
+    if nbytes == 8 && val_ty != "UInt64" {
+      raise fail_isa(
+        "@isa_gen.le_codec! '\{suffix}' 8-byte codec requires UInt64",
+        span,
+      )
+    }
+    if nbytes < 8 && val_ty != "UInt32" {
+      raise fail_isa(
+        "@isa_gen.le_codec! '\{suffix}' \{nbytes}-byte codec requires UInt32",
+        span,
+      )
+    }
+    let flag_set = parse_flag_set(
+      args[2],
+      ["emit", "patch", "get"],
+      false,
+      "@isa_gen.le_codec! '\{suffix}'",
+      span,
+    )
+    let is_u64 = val_ty == "UInt64"
+    let ty_id = raw_id(val_ty)
+    fn byte_extract(shift : Int32) -> @elab.Quote {
+      if shift == 0 {
+        if is_u64 {
+          @graft.quote! { (v & 0xFFUL).to_byte() }
+        } else {
+          @graft.quote! { (v & 0xFFU).to_byte() }
+        }
+      } else if is_u64 {
+        @graft.quote! { ((v >> $shift) & 0xFFUL).to_byte() }
+      } else {
+        @graft.quote! { ((v >> $shift) & 0xFFU).to_byte() }
+      }
+    }
+    fn offset_idx(i : Int32) -> @elab.Quote {
+      if i == 0 {
+        @graft.quote! { offset }
+      } else {
+        @graft.quote! { offset + $i }
+      }
+    }
+    if flag_set.get("emit") is Some(_) {
+      let fn_id = raw_id("emit_\{suffix}_le")
+      let doc = @elab.Quote::doc(
+        "Appends a \{nbytes}-byte little-endian `\{val_ty}` value.",
+      )
+      let stmts : Array[@elab.Quote] = []
+      for i in 0..<nbytes {
+        let ex = byte_extract(i * 8)
+        stmts.push(@graft.quote! { self.bytes.push($ex) })
+      }
+      items.push(
+        @graft.quote! {
+          $(doc)pub fn CodeBuf::$fn_id(self : CodeBuf, v : $ty_id) -> Unit {
+            $*(stmts, "\n  ")
+          }
+        },
+      )
+    }
+    if flag_set.get("patch") is Some(_) {
+      let fn_id = raw_id("patch_\{suffix}_le")
+      let doc = @elab.Quote::doc(
+        "Overwrites a \{nbytes}-byte little-endian `\{val_ty}` at `offset`.",
+      )
+      let stmts : Array[@elab.Quote] = []
+      for i in 0..<nbytes {
+        let idx_q = offset_idx(i)
+        let ex = byte_extract(i * 8)
+        stmts.push(@graft.quote! { self.bytes[$idx_q] = $ex })
+      }
+      items.push(
+        @graft.quote! {
+          $(doc)pub fn CodeBuf::$fn_id(
+            self : CodeBuf,
+            offset : Int32,
+            v : $ty_id,
+          ) -> Unit {
+            $*(stmts, "\n  ")
+          }
+        },
+      )
+    }
+    if flag_set.get("get") is Some(_) {
+      let fn_id = raw_id("get_\{suffix}_le")
+      let doc = @elab.Quote::doc(
+        "Reads a \{nbytes}-byte little-endian `\{val_ty}` at `offset`.",
+      )
+      let conv_id = raw_id(if is_u64 { "to_uint64" } else { "to_uint" })
+      let terms : Array[@elab.Quote] = []
+      for i in 0..<nbytes {
+        let idx_q = offset_idx(i)
+        let shift : Int32 = i * 8
+        if shift == 0 {
+          terms.push(@graft.quote! { self.bytes[$idx_q].$conv_id() })
+        } else {
+          terms.push(
+            @graft.quote! { (self.bytes[$idx_q].$conv_id() << $shift) },
+          )
+        }
+      }
+      items.push(
+        @graft.quote! {
+          $(doc)pub fn CodeBuf::$fn_id(self : CodeBuf, offset : Int32) -> $ty_id {
+            $*(terms, " |\n  ")
+          }
+        },
+      )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="le_codec (\{entries.length()} widths, \{items.length()} methods)",
+  )
+}
+
+///|
+/// Generates `RelocKind` enum and metadata methods (`name`, `isa`, `patch_bytes`,
+/// `is_pc_relative`) from a single declarative table, validating ISA names, patch
+/// widths (1|2|4|8), and uniqueness at compile time.
+///
+/// Entry format: `Variant: isa(aarch64|x86_64|any), patch_bytes, mode(pcrel|abs), elf_name;`
+#graft.decl_elab("reloc_table")
+pub fn elab_reloc_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "reloc_table")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa(
+      "@isa_gen.reloc_table! requires at least one relocation entry",
+      span,
+    )
+  }
+  let rows : Array[(String, String, Int32, Bool, String)] = []
+  let seen_var : Map[String, Bool] = Map([])
+  let seen_elf : Map[String, String] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = vname, tail = rhs)) else {
+      raise fail_isa("@isa_gen.reloc_table! missing ':' in '\{entry}'", span)
+    }
+    if seen_var.get(vname) is Some(_) {
+      raise fail_isa("@isa_gen.reloc_table! duplicate variant '\{vname}'", span)
+    }
+    let args = split_csv(rhs)
+    if args.length() != 4 {
+      raise fail_isa(
+        "@isa_gen.reloc_table! '\{vname}' expects `isa, patch_bytes, mode(pcrel|abs), elf_name`",
+        span,
+      )
+    }
+    let isa = args[0]
+    if isa != "aarch64" && isa != "x86_64" && isa != "any" {
+      raise fail_isa(
+        "@isa_gen.reloc_table! '\{vname}' invalid ISA '\{isa}' (expected aarch64, x86_64, or any)",
+        span,
+      )
+    }
+    guard parse_u32_lit(args[1]) is Some(pw_u) &&
+      (pw_u == 1U || pw_u == 2U || pw_u == 4U || pw_u == 8U) else {
+      raise fail_isa(
+        "@isa_gen.reloc_table! '\{vname}' invalid patch_bytes '\{args[1]}' (expected 1, 2, 4, or 8)",
+        span,
+      )
+    }
+    let is_pcrel = match args[2] {
+      "pcrel" => true
+      "abs" => false
+      _ =>
+        raise fail_isa(
+          "@isa_gen.reloc_table! '\{vname}' invalid mode '\{args[2]}' (expected pcrel or abs)",
+          span,
+        )
+    }
+    let elf_name = args[3]
+    if seen_elf.get(elf_name) is Some(prev) {
+      raise fail_isa(
+        "@isa_gen.reloc_table! duplicate relocation symbol '\{elf_name}' on '\{vname}' (already used by '\{prev}')",
+        span,
+      )
+    }
+    seen_var[vname] = true
+    seen_elf[elf_name] = vname
+    rows.push((vname, isa, pw_u.reinterpret_as_int(), is_pcrel, elf_name))
+  }
+  let variant_ids : Array[@elab.Ident] = []
+  let name_arms : Array[@elab.Quote] = []
+  let isa_arms : Array[@elab.Quote] = []
+  let patch_arms : Array[@elab.Quote] = []
+  let pcrel_arms : Array[@elab.Quote] = []
+  for r in rows {
+    let vid = raw_id(r.0)
+    let isa_lit = @elab.Lit::str(r.1)
+    let pw : Int32 = r.2
+    let pcrel : Bool = r.3
+    let elf_lit = @elab.Lit::str(r.4)
+    variant_ids.push(vid)
+    name_arms.push(@graft.quote! { $vid => $elf_lit })
+    isa_arms.push(@graft.quote! { $vid => $isa_lit })
+    patch_arms.push(@graft.quote! { $vid => $pw })
+    pcrel_arms.push(@graft.quote! { $vid => $pcrel })
+  }
+  let doc_enum = @elab.Quote::doc(
+    "External symbol relocation kind shared by binary and `.S` text emitters.",
+  )
+  let doc_name = @elab.Quote::doc(
+    "Returns the canonical ELF/linker relocation name.",
+  )
+  let doc_isa = @elab.Quote::doc(
+    "Returns the target ISA owning this relocation (`\"aarch64\"`, `\"x86_64\"`, or `\"any\"`).",
+  )
+  let doc_patch = @elab.Quote::doc("Returns the patched slot size in bytes.")
+  let doc_pcrel = @elab.Quote::doc(
+    "Returns whether this relocation is PC-relative.",
+  )
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      $(doc_enum)#derive(Debug, Eq, Hash)
+      pub(all) enum RelocKind {
+        $*(variant_ids, "\n  ")
+      }
+    },
+    @graft.quote! {
+      $(doc_name)pub fn RelocKind::name(self : RelocKind) -> String {
+        match self {
+          $*(name_arms, "\n    ")
+        }
+      }
+    },
+    @graft.quote! {
+      $(doc_isa)pub fn RelocKind::isa(self : RelocKind) -> String {
+        match self {
+          $*(isa_arms, "\n    ")
+        }
+      }
+    },
+    @graft.quote! {
+      $(doc_patch)pub fn RelocKind::patch_bytes(self : RelocKind) -> Int32 {
+        match self {
+          $*(patch_arms, "\n    ")
+        }
+      }
+    },
+    @graft.quote! {
+      $(doc_pcrel)pub fn RelocKind::is_pc_relative(self : RelocKind) -> Bool {
+        match self {
+          $*(pcrel_arms, "\n    ")
+        }
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="reloc_table (\{rows.length()} relocation kinds)",
+  )
+}
+
+///|
+/// Generates compile-time bitfield-disjointness-checked `pack_<name>` and
+/// `unpack_<name>` helpers from a declarative `[hi..lo]` layout specification.
+///
+/// Header entry: `header: codec_name, total_bits;` (1..=32)
+/// Field entries: `field_name: hi..lo;`
+#graft.decl_elab("bitfield_codec")
+pub fn elab_bitfield_codec(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "bitfield_codec")
+  let entries = parse_entries(raw_body)
+  if entries.length() < 2 {
+    raise fail_isa(
+      "@isa_gen.bitfield_codec! requires a header entry and at least one bitfield entry",
+      span,
+    )
+  }
+  guard split_colon(entries[0]) is Some(#(head = hkind, tail = hbody)) &&
+    hkind == "header" else {
+    raise fail_isa(
+      "@isa_gen.bitfield_codec! first entry must be `header: name, total_bits;`",
+      span,
+    )
+  }
+  let hargs = split_csv(hbody)
+  if hargs.length() != 2 {
+    raise fail_isa(
+      "@isa_gen.bitfield_codec! header expects `name, total_bits`",
+      span,
+    )
+  }
+  let cname = hargs[0]
+  guard parse_u32_lit(hargs[1]) is Some(total_u) &&
+    total_u >= 1U &&
+    total_u <= 32U else {
+    raise fail_isa(
+      "@isa_gen.bitfield_codec! invalid total_bits '\{hargs[1]}' (expected 1..=32)",
+      span,
+    )
+  }
+  let total_bits = total_u.reinterpret_as_int()
+  let fields : Array[(String, Int32, Int32, UInt32)] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut used_mask : UInt32 = 0U
+  for idx in 1..<entries.length() {
+    guard split_colon(entries[idx]) is Some(
+      #(head = fname, tail = range_s)
+    ) else {
+      raise fail_isa(
+        "@isa_gen.bitfield_codec! missing ':' in entry '\{entries[idx]}'",
+        span,
+      )
+    }
+    if seen.get(fname) is Some(_) {
+      raise fail_isa(
+        "@isa_gen.bitfield_codec! duplicate field '\{fname}' in '\{cname}'",
+        span,
+      )
+    }
+    guard range_s.find("..") is Some(dot_idx) else {
+      raise fail_isa(
+        "@isa_gen.bitfield_codec! field '\{fname}' expects `hi..lo`, got '\{range_s}'",
+        span,
+      )
+    }
+    let hi_s = range_s.clamped_view(start=0, end=dot_idx).to_owned()
+    let lo_s = range_s.clamped_view(
+      start=dot_idx + 2,
+      end=range_s.length(),
+    ).to_owned()
+    guard parse_u32_lit(hi_s) is Some(hi_u) &&
+      parse_u32_lit(lo_s) is Some(lo_u) else {
+      raise fail_isa(
+        "@isa_gen.bitfield_codec! invalid bit range '\{range_s}' on '\{fname}'",
+        span,
+      )
+    }
+    let hi = hi_u.reinterpret_as_int()
+    let lo = lo_u.reinterpret_as_int()
+    if lo > hi || hi >= total_bits {
+      raise fail_isa(
+        "@isa_gen.bitfield_codec! field '\{fname}' range \{hi}..\{lo} out of bounds for \{total_bits}-bit layout",
+        span,
+      )
+    }
+    let width = hi - lo + 1
+    let raw_mask = if width == 32 { 0xFFFF_FFFFU } else { (1U << width) - 1U }
+    let placed_mask = raw_mask << lo
+    if check_mask_disjoint(used_mask, placed_mask) is Some(ov) {
+      raise fail_isa(
+        "@isa_gen.bitfield_codec! field '\{fname}' (\{hi}..\{lo}) overlaps earlier fields at \{fmt_u32_hex(ov)}",
+        span,
+        note="every bitfield range in a packed layout must be strictly disjoint",
+      )
+    }
+    used_mask = used_mask | placed_mask
+    seen[fname] = true
+    fields.push((fname, hi, lo, raw_mask))
+  }
+  let pack_id = raw_id("pack_\{cname}")
+  let unpack_id = raw_id("unpack_\{cname}")
+  let params : Array[@elab.Quote] = []
+  let pack_terms : Array[@elab.Quote] = []
+  let ret_tys : Array[@elab.Ident] = []
+  let unpack_terms : Array[@elab.Quote] = []
+  for f in fields {
+    let fid = raw_id(f.0)
+    let lo : Int32 = f.2
+    let mask : UInt32 = f.3
+    params.push(@graft.quote! { $fid : UInt32 })
+    ret_tys.push(raw_id("UInt32"))
+    if lo == 0 {
+      pack_terms.push(@graft.quote! { ($fid & $mask) })
+      unpack_terms.push(@graft.quote! { (bits & $mask) })
+    } else {
+      pack_terms.push(@graft.quote! { (($fid & $mask) << $lo) })
+      unpack_terms.push(@graft.quote! { ((bits >> $lo) & $mask) })
+    }
+  }
+  let unpack_item : @elab.Quote = if fields.length() == 1 {
+    let only = unpack_terms[0]
+    @graft.quote! {
+      fn $unpack_id(bits : UInt32) -> UInt32 {
+        $only
+      }
+    }
+  } else {
+    @graft.quote! {
+      fn $unpack_id(bits : UInt32) -> ($*(ret_tys, ", ")) {
+        ($*(unpack_terms, ", "))
+      }
+    }
+  }
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      fn $pack_id($*(params, ", ")) -> UInt32 {
+        $*(pack_terms, " | ")
+      }
+    },
+    unpack_item,
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="bitfield_codec \{cname} (\{fields.length()} fields, \{total_bits}-bit)",
+  )
+}

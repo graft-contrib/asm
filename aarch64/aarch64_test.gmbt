@@ -1,0 +1,248 @@
+///|
+fn u32_at(b : Bytes, off : Int32) -> UInt32 {
+  b[off].to_uint() | (b[off + 1].to_uint() << 8) |
+    (b[off + 2].to_uint() << 16) |
+    (b[off + 3].to_uint() << 24)
+}
+
+///|
+test "aarch64 logical imm64 round-trip" {
+  let cases : Array[UInt64] = [
+    1UL,
+    0xFFUL,
+    0xFFFFUL,
+    0xFFFF_FFFFUL,
+    0x5555_5555_5555_5555UL,
+    0xAAAA_AAAA_AAAA_AAAAUL,
+    0x0000_FFFF_0000_FFFFUL,
+    0x7FFF_FFFF_FFFF_FFFFUL,
+    0x8000_0000_0000_0000UL,
+    0xF0F0_F0F0_F0F0_F0F0UL,
+  ]
+  for v in cases {
+    guard @aarch64.encode_logical_imm64(v) is Some((n, immr, imms)) else {
+      fail(@fmt.format!("expected encodable logical imm: {}", v))
+    }
+    assert_eq(@aarch64.decode_logical_imm64(n, immr, imms), v)
+  }
+  assert_true(@aarch64.encode_logical_imm64(0UL) is None)
+  assert_true(@aarch64.encode_logical_imm64(0xFFFF_FFFF_FFFF_FFFFUL) is None)
+  assert_true(@aarch64.encode_logical_imm64(0x1234_5678UL) is None)
+}
+
+///|
+test "aarch64 fmov imm64 round-trip" {
+  let vals : Array[Double] = [0.125, 0.5, 1.0, 1.5, 2.0, -1.0, -2.5, 16.0, 31.0]
+  for v in vals {
+    guard @aarch64.encode_fmov_imm64(v) is Some(imm8) else {
+      fail(@fmt.format!("expected encodable fmov imm: {}", v))
+    }
+    assert_eq(@aarch64.decode_fmov_imm64(imm8), v)
+  }
+  assert_true(@aarch64.encode_fmov_imm64(0.0) is None)
+  assert_true(@aarch64.encode_fmov_imm64(3.14159) is None)
+}
+
+///|
+test "aarch64 golden encodings and disassembly" {
+  let e = @aarch64.Emitter::new()
+  e.add(@aarch64.x0, @aarch64.x1, @aarch64.x2)
+  e.adds_imm(@aarch64.x0, @aarch64.x0, 1)
+  e.sub(@aarch64.x3, @aarch64.x4, @aarch64.x5)
+  e.mul(@aarch64.x6, @aarch64.x7, @aarch64.x8)
+  e.smulh(@aarch64.x17, @aarch64.x7, @aarch64.x8)
+  e.cmp_shifted(@aarch64.x17, @aarch64.x6, .Asr, 63)
+  e.ldr_reg_lsl3(@aarch64.x9, @aarch64.x10, @aarch64.x11)
+  e.str_d_reg_lsl3(@aarch64.Fpr::d(0), @aarch64.x10, @aarch64.x11)
+  e.fmadd(
+    @aarch64.Fpr::d(0),
+    @aarch64.Fpr::d(1),
+    @aarch64.Fpr::d(2),
+    @aarch64.Fpr::d(3),
+  )
+  e.fsqrt(@aarch64.Fpr::d(4), @aarch64.Fpr::d(5))
+  e.fcmp(@aarch64.Fpr::d(0), @aarch64.Fpr::d(1))
+  e.stp_pre(@aarch64.x29, @aarch64.x30, @aarch64.sp, -16)
+  e.ldp_post(@aarch64.x29, @aarch64.x30, @aarch64.sp, 16)
+  e.cset(@aarch64.x0, .Lt)
+  e.ret()
+  let code = e.finish()
+  let expected : Array[#(off : Int32, word : UInt32)] = [
+    #(off = 0, word = 0x8B02_0020U),
+    #(off = 4, word = 0xB100_0400U),
+    #(off = 8, word = 0xCB05_0083U),
+    #(off = 12, word = 0x9B08_7CE6U),
+    #(off = 16, word = 0x9B48_7CF1U),
+    #(off = 20, word = 0xEB86_FE3FU),
+    #(off = 24, word = 0xF86B_7949U),
+    #(off = 28, word = 0xFC2B_7940U),
+    #(off = 32, word = 0x1F42_0C20U),
+    #(off = 36, word = 0x1E61_C0A4U),
+    #(off = 40, word = 0x1E61_2000U),
+    #(off = 44, word = 0xA9BF_7BFDU),
+    #(off = 48, word = 0xA8C1_7BFDU),
+    #(off = 52, word = 0x9A9F_A7E0U),
+    #(off = 56, word = 0xD65F_03C0U),
+  ]
+  for row in expected {
+    let #(off~, word~) = row
+    assert_eq(u32_at(code, off), word)
+  }
+  let text = @aarch64.disasm_bytes(code)
+  assert_true(text.contains("add x0, x1, x2"))
+  assert_true(text.contains("adds x0, x0, #1"))
+  assert_true(text.contains("smulh x17, x7, x8"))
+  assert_true(text.contains("cmp x17, x6, asr #63"))
+  assert_true(text.contains("fmadd d0, d1, d2, d3"))
+  assert_true(text.contains("fsqrt d4, d5"))
+  assert_true(text.contains("cset x0, lt"))
+  assert_true(text.contains("ret"))
+}
+
+///|
+test "aarch64 16/32-bit hash & load encodings" {
+  let e = @aarch64.Emitter::new()
+  e.ldrh_imm(@aarch64.x0, @aarch64.x1, 0)
+  e.ldrh_imm(@aarch64.x0, @aarch64.x1, 4)
+  e.ldr_w_reg_lsl2(@aarch64.x2, @aarch64.x3, @aarch64.x4)
+  e.eor_w(@aarch64.x5, @aarch64.x6, @aarch64.x7)
+  e.mul_w(@aarch64.x8, @aarch64.x9, @aarch64.x10)
+  e.add_w(@aarch64.x11, @aarch64.x12, @aarch64.x13)
+  e.ror_w_imm(@aarch64.x14, @aarch64.x15, 17)
+  let code = e.finish()
+  assert_eq(u32_at(code, 0), 0x7940_0020U)
+  assert_eq(u32_at(code, 4), 0x7940_0820U)
+  assert_eq(u32_at(code, 8), 0xB864_7862U)
+  assert_eq(u32_at(code, 12), 0x4A07_00C5U)
+  assert_eq(u32_at(code, 16), 0x1B0A_7D28U)
+  assert_eq(u32_at(code, 20), 0x0B0D_018BU)
+  assert_eq(u32_at(code, 24), 0x138F_45EEU)
+}
+
+///|
+test "aarch64 rejects sp/xzr misuse" {
+  let e = @aarch64.Emitter::new()
+  let bad = try {
+    e.add(@aarch64.sp, @aarch64.x0, @aarch64.x1)
+    false
+  } catch {
+    @asm.InvalidOperand(_) => true
+    _ => false
+  }
+  assert_true(bad)
+  let bad2 = try {
+    e.ldr_imm(@aarch64.x0, @aarch64.xzr, 0)
+    false
+  } catch {
+    @asm.InvalidOperand(_) => true
+    _ => false
+  }
+  assert_true(bad2)
+}
+
+///|
+test "aarch64 encode_b_rel positive, negative, and alignment check" {
+  assert_eq(@aarch64.encode_b_rel(0), 0x1400_0000U)
+  assert_eq(@aarch64.encode_b_rel(16), 0x1400_0004U)
+  assert_eq(@aarch64.encode_b_rel(-4), 0x17FF_FFFFU)
+  assert_eq(@aarch64.encode_b_rel(-16), 0x17FF_FFFCU)
+  let bad_align = try {
+    let _ = @aarch64.encode_b_rel(2)
+    false
+  } catch {
+    @asm.InvalidImmediate(_) => true
+    _ => false
+  }
+  assert_true(bad_align)
+  let bad_range = try {
+    let _ = @aarch64.encode_b_rel(134_217_728)
+    false
+  } catch {
+    @asm.InvalidImmediate(_) => true
+    _ => false
+  }
+  assert_true(bad_range)
+}
+
+///|
+test "aarch64 bitfield, 32-bit, extended mem, atomics, neon, and relocs" {
+  let e = @aarch64.Emitter::new()
+  e.ubfx(@aarch64.x1, @aarch64.x0, 8, 8)
+  e.sbfx(@aarch64.x2, @aarch64.x0, 16, 16)
+  e.ubfx_w(@aarch64.x3, @aarch64.x0, 4, 8)
+  e.sbfx_w(@aarch64.x4, @aarch64.x0, 0, 16)
+  e.bfxil(@aarch64.x5, @aarch64.x1, 16, 32)
+  e.bic(@aarch64.x6, @aarch64.x1, @aarch64.x2)
+  e.bics(@aarch64.x7, @aarch64.x1, @aarch64.x2)
+  e.clz(@aarch64.x8, @aarch64.x1)
+  e.rbit(@aarch64.x9, @aarch64.x1)
+  e.rev(@aarch64.x10, @aarch64.x1)
+  e.sub_w(@aarch64.x1, @aarch64.x2, @aarch64.x3)
+  e.adds_w(@aarch64.x1, @aarch64.x2, @aarch64.x3)
+  e.subs_w(@aarch64.x1, @aarch64.x2, @aarch64.x3)
+  e.cmp_w(@aarch64.x1, @aarch64.x2)
+  e.cmp_w_imm(@aarch64.x1, 42)
+  e.and_w(@aarch64.x1, @aarch64.x2, @aarch64.x3)
+  e.orr_w(@aarch64.x1, @aarch64.x2, @aarch64.x3)
+  e.mov_w(@aarch64.x1, @aarch64.x2)
+  e.lsr_w_imm(@aarch64.x1, @aarch64.x2, 4)
+  e.lsl_w_imm(@aarch64.x1, @aarch64.x2, 3)
+  e.asr_w_imm(@aarch64.x1, @aarch64.x2, 5)
+  e.ldr_addr(.W64, @aarch64.x1, .BaseOff(@aarch64.x19, 16))
+  e.ldr_addr(.W64, @aarch64.x1, .BaseOff(@aarch64.x19, -8))
+  e.str_addr(.W32, @aarch64.x2, .BaseOff(@aarch64.x19, 20))
+  e.ldr_addr(.W32, @aarch64.x0, .PostIdx(@aarch64.x21, 4))
+  e.ldrsw_reg_lsl2(@aarch64.x17, @aarch64.x23, @aarch64.x16)
+  e.str_w_reg_lsl2(@aarch64.x17, @aarch64.x23, @aarch64.x16)
+  e.dmb_ish()
+  e.ldar(@aarch64.x1, @aarch64.x2)
+  e.stlr(@aarch64.x1, @aarch64.x2)
+  e.ldaxr(@aarch64.x1, @aarch64.x2)
+  e.stlxr(@aarch64.x3, @aarch64.x1, @aarch64.x2)
+  e.casal(@aarch64.x3, @aarch64.x1, @aarch64.x2)
+  let v0 = @aarch64.VReg::v(0)
+  let v1 = @aarch64.VReg::v(1)
+  let v2 = @aarch64.VReg::v(2)
+  e.ldr_q_imm(v0, @aarch64.x1, 0)
+  e.str_q_imm(v0, @aarch64.x2, 16)
+  e.dup_16b(v1, @aarch64.x3)
+  e.cmeq_16b(v2, v0, v1)
+  e.cmhi_16b(v2, v0, v1)
+  e.and_16b(v2, v0, v1)
+  e.orr_16b(v2, v0, v1)
+  e.eor_16b(v2, v0, v1)
+  e.add_16b(v2, v0, v1)
+  e.addv_16b(v2, v0)
+  e.umov_d(@aarch64.x4, v2, 1)
+  e.adrp_extern(@aarch64.x23, "my_tbl")
+  e.add_lo12_extern(@aarch64.x23, @aarch64.x23, "my_tbl")
+  e.bl_extern("my_helper")
+  let bytes = e.finish()
+  let d = @aarch64.disasm_bytes(bytes)
+  assert_true(!d.contains(".word"))
+  assert_eq(e.relocs.length(), 3)
+}
+
+///|
+test "aarch64 TextEmitter produces valid GAS assembly" {
+  let t = @aarch64.TextEmitter::new()
+  t.text_section()
+  t.align(4)
+  t.globl_fn("demo_entry")
+  t.stp(@aarch64.x29, @aarch64.x30, .PreIdx(@aarch64.sp, -16))
+  t.mov(@aarch64.x29, @aarch64.sp)
+  t.adrp(@aarch64.x23, ".Ltbl")
+  t.add_lo12(@aarch64.x23, @aarch64.x23, ".Ltbl")
+  t.ldr(.W32, @aarch64.x0, .PostIdx(@aarch64.x21, 4))
+  t.ldrsw(@aarch64.x17, .RegOff(@aarch64.x23, @aarch64.x16, 2))
+  t.bl_sym("ext_fn")
+  t.ldp(@aarch64.x29, @aarch64.x30, .PostIdx(@aarch64.sp, 16))
+  t.ret()
+  t.rodata_section()
+  t.align(2)
+  t.rel32_table(".Ltbl", ["demo_entry"], pad_to=4, pad_label="demo_entry")
+  let s = t.finish()
+  assert_true(s.contains("ldr  w0, [x21], #4"))
+  assert_true(s.contains("ldrsw x17, [x23, x16, lsl #2]"))
+  assert_true(s.contains(".word demo_entry - .Ltbl"))
+}

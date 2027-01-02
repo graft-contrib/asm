@@ -1,0 +1,41 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/asm/bounds"
+
+// Values
+pub fn encode_logical_imm64(UInt64) -> (UInt32, UInt32, UInt32)?
+
+pub fn is_valid_a64_b_rel(Int32) -> Bool
+
+pub fn is_valid_a64_imm12(Int32) -> Bool
+
+pub fn is_valid_a64_imm16(Int32) -> Bool
+
+pub fn is_valid_a64_pair_off(Int32) -> Bool
+
+pub fn is_valid_a64_scaled_or_unscaled_64(Int32) -> Bool
+
+pub fn is_valid_a64_shift32(Int32) -> Bool
+
+pub fn is_valid_a64_shift64(Int32) -> Bool
+
+pub fn is_valid_a64_simm9(Int32) -> Bool
+
+pub fn is_valid_a64_uimm32_off(Int32) -> Bool
+
+pub fn is_valid_a64_uimm64_off(Int32) -> Bool
+
+pub fn is_valid_x64_shift32(Int32) -> Bool
+
+pub fn is_valid_x64_shift64(Int32) -> Bool
+
+pub fn is_valid_x64_simm32(Int64) -> Bool
+
+pub fn is_valid_x64_uimm32(Int64) -> Bool
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,46 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/asm/exec"
+
+import {
+  "graft-contrib/asm",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn host_arch() -> HostArch
+
+pub fn page_size() -> Int64
+
+// Errors
+
+// Types and methods
+pub type CodeArena
+pub fn CodeArena::append(Self, Bytes, align? : Int32) -> Int32 raise @asm.AsmError
+pub fn CodeArena::base_addr(Self) -> UInt64
+pub fn CodeArena::capacity(Self) -> Int32
+pub fn CodeArena::new(min_bytes? : Int32) -> Self raise @asm.AsmError
+pub fn CodeArena::patch_bytes(Self, Int32, Bytes) -> Unit raise @asm.AsmError
+pub fn CodeArena::patch_u32(Self, Int32, UInt32) -> Unit raise @asm.AsmError
+pub fn CodeArena::release(Self) -> Unit
+pub fn CodeArena::reset(Self) -> Unit
+pub fn CodeArena::used(Self) -> Int32
+
+pub type ExecMem
+pub fn ExecMem::addr(Self) -> UInt64
+pub fn ExecMem::call_f64_2(Self, Double, Double, offset? : Int32) -> Double raise @asm.AsmError
+pub fn ExecMem::call_i64_0(Self, offset? : Int32) -> Int64 raise @asm.AsmError
+pub fn ExecMem::call_i64_2(Self, Int64, Int64, offset? : Int32) -> Int64 raise @asm.AsmError
+pub fn ExecMem::from_bytes(Bytes) -> Self raise @asm.AsmError
+pub fn ExecMem::length(Self) -> Int32
+pub fn ExecMem::release(Self) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) enum HostArch {
+  AArch64
+  X86_64
+  Unknown
+}
+
+// Type aliases
+
+// Traits

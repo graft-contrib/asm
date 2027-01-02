@@ -1,0 +1,744 @@
+///|
+fn xmm_name(idx : Int32) -> String {
+  @fmt.format!("xmm{}", idx & 15)
+}
+
+///|
+fn read_u8(code : Bytes, pos : Int32) -> Int32? {
+  if pos < 0 || pos >= code.length() { None } else { Some(code[pos].to_int()) }
+}
+
+///|
+fn read_i8(code : Bytes, pos : Int32) -> Int32? {
+  if pos < 0 || pos >= code.length() {
+    None
+  } else {
+    let v = code[pos].to_int()
+    Some(if v >= 128 { v - 256 } else { v })
+  }
+}
+
+///|
+fn read_i32_le(code : Bytes, pos : Int32) -> Int32? {
+  if pos < 0 || pos + 4 > code.length() {
+    None
+  } else {
+    let u : UInt32 = code[pos].to_uint() | (code[pos + 1].to_uint() << 8) |
+      (code[pos + 2].to_uint() << 16) |
+      (code[pos + 3].to_uint() << 24)
+    Some(u.reinterpret_as_int())
+  }
+}
+
+///|
+fn read_u64_le(code : Bytes, pos : Int32) -> UInt64? {
+  if pos < 0 || pos + 8 > code.length() {
+    None
+  } else {
+    let mut v = 0UL
+    for i in 0..<8 {
+      v = v | (code[pos + i].to_int64().reinterpret_as_uint64() << (i * 8))
+    }
+    Some(v)
+  }
+}
+
+///|
+fn hex_u64(v : UInt64) -> String {
+  if v == 0UL {
+    return "0"
+  }
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  sb.write_string("0x")
+  let mut started = false
+  let mut shift = 60
+  while shift >= 0 {
+    let nib = ((v >> shift) & 0xFUL).to_int()
+    if nib != 0 || started {
+      started = true
+      sb.write_char(digits.code_unit_at(nib).to_int().unsafe_to_char())
+    }
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+///|
+fn format_disp(disp : Int32) -> String {
+  if disp == 0 {
+    ""
+  } else if disp > 0 {
+    @fmt.format!(" + {}", disp)
+  } else {
+    @fmt.format!(" - {}", -disp.to_int64())
+  }
+}
+
+///|
+fn decode_modrm_rm(
+  code : Bytes,
+  pos : Int32,
+  rex_x : Int32,
+  rex_b : Int32,
+  rm_is_xmm : Bool,
+  rm_is_8 : Bool,
+) -> (Int32, String, Int32)? {
+  if pos < 0 || pos >= code.length() {
+    return None
+  }
+  let modrm = code[pos].to_int()
+  let md = (modrm >> 6) & 3
+  let reg = (modrm >> 3) & 7
+  let rm = modrm & 7
+  let mut cur = pos + 1
+  if md == 3 {
+    let idx = (rex_b << 3) | rm
+    let name = if rm_is_xmm {
+      xmm_name(idx)
+    } else if rm_is_8 { gpr8_name(idx) } else { gpr64_name(idx) }
+    return Some((reg, name, cur))
+  }
+  let base_expr = if rm == 4 {
+    if cur >= code.length() {
+      return None
+    }
+    let sib = code[cur].to_int()
+    cur += 1
+    let scale = 1 << ((sib >> 6) & 3)
+    let index_raw = (sib >> 3) & 7
+    let base_raw = sib & 7
+    let index_full = (rex_x << 3) | index_raw
+    let base_full = (rex_b << 3) | base_raw
+    if md == 0 && base_raw == 5 {
+      guard read_i32_le(code, cur) is Some(d) else { return None }
+      cur += 4
+      let idx_part = if index_full == 4 {
+        ""
+      } else if scale == 1 {
+        @fmt.format!("{} + ", gpr64_name(index_full))
+      } else {
+        @fmt.format!("{}*{} + ", gpr64_name(index_full), scale)
+      }
+      return Some((reg, @fmt.format!("[{}{}]", idx_part, d), cur))
+    }
+    let bname = gpr64_name(base_full)
+    if index_full == 4 {
+      bname
+    } else if scale == 1 {
+      @fmt.format!("{} + {}", bname, gpr64_name(index_full))
+    } else {
+      @fmt.format!("{} + {}*{}", bname, gpr64_name(index_full), scale)
+    }
+  } else if md == 0 && rm == 5 {
+    guard read_i32_le(code, cur) is Some(d) else { return None }
+    cur += 4
+    return Some((reg, @fmt.format!("[rip{}]", format_disp(d)), cur))
+  } else {
+    gpr64_name((rex_b << 3) | rm)
+  }
+  let disp = if md == 1 {
+    guard read_i8(code, cur) is Some(d) else { return None }
+    cur += 1
+    d
+  } else if md == 2 {
+    guard read_i32_le(code, cur) is Some(d) else { return None }
+    cur += 4
+    d
+  } else {
+    0
+  }
+  Some((reg, @fmt.format!("[{}{}]", base_expr, format_disp(disp)), cur))
+}
+
+///|
+fn fallback_byte(code : Bytes, offset : Int32) -> (String, Int32) {
+  (@fmt.format!("db 0x{}", hex_byte(code[offset])), 1)
+}
+
+///|
+/// Decodes one x86-64 instruction starting at `offset`, returning `(mnemonic, byte_len)`.
+/// Never panics on truncated or unknown encodings (`db 0xXX`, length `1`).
+pub fn disasm_one(code : Bytes, offset : Int32) -> (String, Int32) {
+  if offset < 0 || offset >= code.length() {
+    return ("<eof>", 0)
+  }
+  let mut pos = offset
+  let mut has_66 = false
+  let mut has_f2 = false
+  let mut has_f3 = false
+  let mut rex_w = false
+  let mut rex_r = 0
+  let mut rex_x = 0
+  let mut rex_b = 0
+  let mut has_rex = false
+  while pos < code.length() {
+    let b = code[pos]
+    if b == 0x66 {
+      has_66 = true
+      pos += 1
+    } else if b == 0xF2 {
+      has_f2 = true
+      pos += 1
+    } else if b == 0xF3 {
+      has_f3 = true
+      pos += 1
+    } else {
+      break
+    }
+  }
+  if pos < code.length() {
+    let b = code[pos].to_int()
+    if b >= 0x40 && b <= 0x4F {
+      has_rex = true
+      rex_w = (b & 8) != 0
+      rex_r = if (b & 4) != 0 { 1 } else { 0 }
+      rex_x = if (b & 2) != 0 { 1 } else { 0 }
+      rex_b = if (b & 1) != 0 { 1 } else { 0 }
+      pos += 1
+    }
+  }
+  if pos >= code.length() {
+    return fallback_byte(code, offset)
+  }
+  let op = code[pos].to_int()
+  pos += 1
+  if op == 0x0F {
+    if pos >= code.length() {
+      return fallback_byte(code, offset)
+    }
+    let op2 = code[pos].to_int()
+    pos += 1
+    if op2 == 0x1F &&
+      pos + 3 <= code.length() &&
+      code[pos] == 0x44 &&
+      code[pos + 1] == 0x00 &&
+      code[pos + 2] == 0x00 {
+      return ("nop5", pos + 3 - offset)
+    }
+    if has_f3 && disasm_x64_bitcnt_f3(op2) is Some(mn) {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("{} {}, {}", mn, gpr64_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_f3 && op2 == 0x6F {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("movdqu {}, {}", xmm_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_f3 && op2 == 0x7F {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("movdqu {}, {}", rm_s, xmm_name((rex_r << 3) | reg)),
+        next - offset,
+      )
+    }
+    if has_66 && op2 == 0x70 {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      guard read_u8(code, next) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!(
+          "pshufd {}, {}, {}",
+          xmm_name((rex_r << 3) | reg),
+          rm_s,
+          imm,
+        ),
+        next + 1 - offset,
+      )
+    }
+    if has_66 && op2 == 0xD7 {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("pmovmskb {}, {}", gpr32_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_66 && op2 == 0x6E && !rex_w {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("movd {}, {}", xmm_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_66 && op2 == 0x7E && !rex_w {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("movd {}, {}", rm_s, xmm_name((rex_r << 3) | reg)),
+        next - offset,
+      )
+    }
+    if op2 == 0xB7 {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("movzx {}, word {}", gpr64_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if op2 == 0xBE || op2 == 0xBF {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      let sz = if op2 == 0xBE { "byte" } else { "word" }
+      return (
+        @fmt.format!(
+          "movsx {}, {} {}",
+          gpr64_name((rex_r << 3) | reg),
+          sz,
+          rm_s,
+        ),
+        next - offset,
+      )
+    }
+    if has_66 && op2 == 0x3A {
+      if pos + 1 >= code.length() || code[pos] != 0x0B {
+        return fallback_byte(code, offset)
+      }
+      pos += 1
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      if next >= code.length() {
+        return fallback_byte(code, offset)
+      }
+      let imm = code[next].to_int()
+      return (
+        @fmt.format!(
+          "roundsd {}, {}, {}",
+          xmm_name((rex_r << 3) | reg),
+          rm_s,
+          imm,
+        ),
+        next + 1 - offset,
+      )
+    }
+    if op2 >= 0x40 && op2 <= 0x4F {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!(
+          "cmov{} {}, {}",
+          cond_name(op2 - 0x40),
+          gpr64_name((rex_r << 3) | reg),
+          rm_s,
+        ),
+        next - offset,
+      )
+    }
+    if op2 >= 0x80 && op2 <= 0x8F {
+      guard read_i32_le(code, pos) is Some(rel) else {
+        return fallback_byte(code, offset)
+      }
+      let next = pos + 4
+      return (
+        @fmt.format!("j{} {}", cond_name(op2 - 0x80), next + rel),
+        next - offset,
+      )
+    }
+    if op2 >= 0x90 && op2 <= 0x9F {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, true) is Some(
+        (_reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("set{} {}", cond_name(op2 - 0x90), rm_s),
+        next - offset,
+      )
+    }
+    if op2 == 0xAF {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("imul {}, {}", gpr64_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if op2 == 0xB6 {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, true) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("movzx {}, {}", gpr64_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_66 && (op2 == 0x6E || op2 == 0x7E) {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      let xreg = xmm_name((rex_r << 3) | reg)
+      let text = if op2 == 0x6E {
+        @fmt.format!("movq {}, {}", xreg, rm_s)
+      } else {
+        @fmt.format!("movq {}, {}", rm_s, xreg)
+      }
+      return (text, next - offset)
+    }
+    if has_f2 && op2 == 0x2A {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("cvtsi2sd {}, {}", xmm_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_f2 && op2 == 0x2C {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("cvttsd2si {}, {}", gpr64_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    if has_f2 && (op2 == 0x10 || op2 == 0x11) {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      let xreg = xmm_name((rex_r << 3) | reg)
+      let text = if op2 == 0x10 {
+        @fmt.format!("movsd {}, {}", xreg, rm_s)
+      } else {
+        @fmt.format!("movsd {}, {}", rm_s, xreg)
+      }
+      return (text, next - offset)
+    }
+    if disasm_x64_sse_rr(has_66, has_f2, op2) is Some(mn) {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, true, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("{} {}, {}", mn, xmm_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    return fallback_byte(code, offset)
+  }
+  if op >= 0x50 && op <= 0x57 {
+    return (
+      @fmt.format!("push {}", gpr64_name((rex_b << 3) | (op - 0x50))),
+      pos - offset,
+    )
+  }
+  if op >= 0x58 && op <= 0x5F {
+    return (
+      @fmt.format!("pop {}", gpr64_name((rex_b << 3) | (op - 0x58))),
+      pos - offset,
+    )
+  }
+  if op >= 0xB8 && op <= 0xBF {
+    let reg = (rex_b << 3) | (op - 0xB8)
+    if rex_w {
+      guard read_u64_le(code, pos) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("mov {}, {}", gpr64_name(reg), hex_u64(imm)),
+        pos + 8 - offset,
+      )
+    } else {
+      guard read_i32_le(code, pos) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      return (
+        @fmt.format!("mov {}, {}", gpr32_name(reg), imm.to_int64()),
+        pos + 4 - offset,
+      )
+    }
+  }
+  if op == 0xE8 || op == 0xE9 {
+    guard read_i32_le(code, pos) is Some(rel) else {
+      return fallback_byte(code, offset)
+    }
+    let next = pos + 4
+    let mn = if op == 0xE8 { "call" } else { "jmp" }
+    return (@fmt.format!("{} {}", mn, next + rel), next - offset)
+  }
+  if disasm_x64_alu_rr(op) is Some(mn) {
+    guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+      (reg, rm_s, next)
+    ) else {
+      return fallback_byte(code, offset)
+    }
+    return (
+      @fmt.format!("{} {}, {}", mn, rm_s, gpr64_name((rex_r << 3) | reg)),
+      next - offset,
+    )
+  }
+  if op == 0x8B || op == 0x8D {
+    guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+      (reg, rm_s, next)
+    ) else {
+      return fallback_byte(code, offset)
+    }
+    let mn = if op == 0x8B { "mov" } else { "lea" }
+    return (
+      @fmt.format!("{} {}, {}", mn, gpr64_name((rex_r << 3) | reg), rm_s),
+      next - offset,
+    )
+  }
+  if op == 0x81 || op == 0x83 {
+    guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+      (ext, rm_s, next)
+    ) else {
+      return fallback_byte(code, offset)
+    }
+    let (imm, end_pos) = if op == 0x83 {
+      guard read_i8(code, next) is Some(d) else {
+        return fallback_byte(code, offset)
+      }
+      (d, next + 1)
+    } else {
+      guard read_i32_le(code, next) is Some(d) else {
+        return fallback_byte(code, offset)
+      }
+      (d, next + 4)
+    }
+    guard disasm_x64_alu_ri(ext) is Some(mn) else {
+      return fallback_byte(code, offset)
+    }
+    return (@fmt.format!("{} {}, {}", mn, rm_s, imm), end_pos - offset)
+  }
+  if disasm_x64_fixed1(op) is Some(mn) {
+    return (mn, pos - offset)
+  }
+  match op {
+    0x88 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, true) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      let _ = has_rex
+      (
+        @fmt.format!("mov byte {}, {}", rm_s, gpr8_name((rex_r << 3) | reg)),
+        next - offset,
+      )
+    }
+    0xC7 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (ext, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      if ext != 0 {
+        return fallback_byte(code, offset)
+      }
+      guard read_i32_le(code, next) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      (@fmt.format!("mov {}, {}", rm_s, imm), next + 4 - offset)
+    }
+    0xD3 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (ext, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      guard disasm_x64_shift_cl(ext) is Some(mn) else {
+        return fallback_byte(code, offset)
+      }
+      (@fmt.format!("{} {}, cl", mn, rm_s), next - offset)
+    }
+    0x63 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      (
+        @fmt.format!("movsxd {}, {}", gpr64_name((rex_r << 3) | reg), rm_s),
+        next - offset,
+      )
+    }
+    0x69 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      guard read_i32_le(code, next) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      (
+        @fmt.format!(
+          "imul {}, {}, {}",
+          gpr64_name((rex_r << 3) | reg),
+          rm_s,
+          imm,
+        ),
+        next + 4 - offset,
+      )
+    }
+    0x6B => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (reg, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      guard read_i8(code, next) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      (
+        @fmt.format!(
+          "imul {}, {}, {}",
+          gpr64_name((rex_r << 3) | reg),
+          rm_s,
+          imm,
+        ),
+        next + 1 - offset,
+      )
+    }
+    0xC1 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (ext, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      guard read_u8(code, next) is Some(imm) else {
+        return fallback_byte(code, offset)
+      }
+      guard disasm_x64_shift_ri(ext) is Some(mn) else {
+        return fallback_byte(code, offset)
+      }
+      (@fmt.format!("{} {}, {}", mn, rm_s, imm), next + 1 - offset)
+    }
+    0xF7 => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (ext, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      if ext == 0 {
+        guard read_i32_le(code, next) is Some(imm) else {
+          return fallback_byte(code, offset)
+        }
+        return (@fmt.format!("test {}, {}", rm_s, imm), next + 4 - offset)
+      }
+      guard disasm_x64_unary_f7(ext) is Some(mn) else {
+        return fallback_byte(code, offset)
+      }
+      (@fmt.format!("{} {}", mn, rm_s), next - offset)
+    }
+    0xFF => {
+      guard decode_modrm_rm(code, pos, rex_x, rex_b, false, false) is Some(
+        (ext, rm_s, next)
+      ) else {
+        return fallback_byte(code, offset)
+      }
+      let mn = match ext {
+        2 => "call"
+        4 => "jmp"
+        _ => return fallback_byte(code, offset)
+      }
+      (@fmt.format!("{} {}", mn, rm_s), next - offset)
+    }
+    _ => fallback_byte(code, offset)
+  }
+}
+
+///|
+/// Disassembles an x86-64 machine-code buffer into offset-prefixed mnemonic lines.
+pub fn disasm_bytes(code : Bytes, base_offset~ : Int32 = 0) -> String {
+  let sb = StringBuilder()
+  let mut pos = 0
+  while pos < code.length() {
+    if pos > 0 {
+      sb.write_char('\n')
+    }
+    let (text, step) = disasm_one(code, pos)
+    let safe_step = if step <= 0 { 1 } else { step }
+    sb.write_string((base_offset + pos).to_string())
+    sb.write_string(": ")
+    sb.write_string(text)
+    pos += safe_step
+  }
+  sb.to_string()
+}
+
+///|
+fn hex_byte(b : Byte) -> String {
+  let digits = "0123456789abcdef"
+  let v = b.to_int()
+  let hi = digits.code_unit_at((v >> 4) & 0xF).to_int().unsafe_to_char()
+  let lo = digits.code_unit_at(v & 0xF).to_int().unsafe_to_char()
+  hi.to_string() + lo.to_string()
+}
+
+///|
+/// Formats an x86-64 machine-code buffer as offset-prefixed hex bytes for inspection.
+pub fn format_hex(code : Bytes, base_offset~ : Int32 = 0) -> String {
+  let sb = StringBuilder()
+  for i in 0..<code.length() {
+    if i > 0 {
+      if (i & 15) == 0 { sb.write_char('\n') } else { sb.write_char(' ') }
+    }
+    if (i & 15) == 0 {
+      sb.write_string((base_offset + i).to_string())
+      sb.write_string(": ")
+    }
+    sb.write_string(hex_byte(code[i]))
+  }
+  sb.to_string()
+}

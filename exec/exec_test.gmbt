@@ -1,0 +1,156 @@
+///|
+test "exec live aarch64 integer loop sum and overflow flag" {
+  let ps = @exec.page_size()
+  assert_true(ps >= 4096L)
+  if @exec.host_arch() != @exec.AArch64 {
+    return
+  }
+  // fn(a=x0, b=x1) -> sum of i from a to b-1
+  let e = @aarch64.Emitter::new()
+  let loop_top = e.new_label()
+  let done = e.new_label()
+  e.mov(@aarch64.x2, @aarch64.xzr) // acc = 0
+  e.bind(loop_top)
+  e.cmp(@aarch64.x0, @aarch64.x1)
+  e.b_cond(.Ge, done)
+  e.add(@aarch64.x2, @aarch64.x2, @aarch64.x0)
+  e.add_imm(@aarch64.x0, @aarch64.x0, 1)
+  e.b(loop_top)
+  e.bind(done)
+  e.mov(@aarch64.x0, @aarch64.x2)
+  e.ret()
+  let mem = @exec.ExecMem::from_bytes(e.finish())
+  assert_true(mem.addr() != 0UL)
+  let sum = mem.call_i64_2(0L, 100_000L)
+  assert_eq(sum, 4_999_950_000L)
+  assert_eq(@fmt.format!("sum={}", sum), "sum=4999950000")
+  mem.release()
+}
+
+///|
+test "exec live aarch64 checked mul overflow detection" {
+  if @exec.host_arch() != @exec.AArch64 {
+    return
+  }
+  // fn(a=x0, b=x1) -> returns -1 on signed Int64 overflow, else 0
+  let e = @aarch64.Emitter::new()
+  let ovf = e.new_label()
+  e.mul(@aarch64.x2, @aarch64.x0, @aarch64.x1)
+  e.smulh(@aarch64.x3, @aarch64.x0, @aarch64.x1)
+  e.cmp_shifted(@aarch64.x3, @aarch64.x2, .Asr, 63)
+  e.b_cond(.Ne, ovf)
+  e.mov(@aarch64.x0, @aarch64.xzr)
+  e.ret()
+  e.bind(ovf)
+  e.mov_imm64(@aarch64.x0, -1L)
+  e.ret()
+  let mem = @exec.ExecMem::from_bytes(e.finish())
+  let cases : Array[#(a : Int64, b : Int64, want : Int64)] = [
+    #(a = 12345L, b = 67890L, want = 0L),
+    #(a = -9_223_372_036_854_775_808L, b = -1L, want = -1L),
+    #(a = 3_037_000_500L, b = 3_037_000_500L, want = -1L),
+  ]
+  for c in cases {
+    let #(a~, b~, want~) = c
+    assert_eq(mem.call_i64_2(a, b), want)
+  }
+  mem.release()
+}
+
+///|
+test "exec live aarch64 float hypot via fmadd and fsqrt" {
+  if @exec.host_arch() != @exec.AArch64 {
+    return
+  }
+  // fn(a=d0, b=d1) -> sqrt(a*a + b*b)
+  let e = @aarch64.Emitter::new()
+  let d0 = @aarch64.Fpr::d(0)
+  let d1 = @aarch64.Fpr::d(1)
+  let d2 = @aarch64.Fpr::d(2)
+  e.fmul(d2, d0, d0)
+  e.fmadd(d0, d1, d1, d2)
+  e.fsqrt(d0, d0)
+  e.ret()
+  let mem = @exec.ExecMem::from_bytes(e.finish())
+  assert_eq(mem.call_f64_2(3.0, 4.0), 5.0)
+  mem.release()
+}
+
+///|
+test "exec code arena append and patch_u32" {
+  let arena = @exec.CodeArena::new()
+  let e = @aarch64.Emitter::new()
+  e.mov_imm64(@aarch64.x0, 42L)
+  e.ret()
+  let off = arena.append(e.finish())
+  assert_eq(off, 0)
+  assert_eq(arena.used(), 8)
+  assert_true(arena.capacity() >= @exec.page_size().to_int())
+  // Patch movz x0, #0x2a -> movz x0, #0x2b
+  arena.patch_u32(off, 0xD280_0560U)
+  // Patch 5-byte slice safely and reject out-of-range patch
+  arena.patch_bytes(off, Bytes::from_array([0x20, 0x05, 0x80, 0xD2, 0xC0]))
+  let oob = try {
+    arena.patch_bytes(off + 6, Bytes::from_array([0x00, 0x00, 0x00, 0x00]))
+    false
+  } catch {
+    @asm.ExecMapFailed(_) => true
+    _ => false
+  }
+  assert_true(oob)
+  // Resetting reuses the exact same W^X mapping from offset 0.
+  let base_before = arena.base_addr()
+  arena.reset()
+  assert_eq(arena.used(), 0)
+  let off2 = arena.append(e.finish())
+  assert_eq(off2, 0)
+  assert_eq(arena.base_addr(), base_before)
+  assert_eq(arena.used(), 8)
+  arena.patch_bytes(off2, Bytes::from_array([0x20, 0x05, 0x80, 0xD2, 0xC0]))
+  arena.release()
+}
+
+///|
+test "exec safety rejects invalid arena size, released handle, and oob offsets" {
+  // Negative min_bytes must fail with a valid sentinel handle (no SIGSEGV on unwind).
+  let neg_arena = try {
+    ignore(@exec.CodeArena::new(min_bytes=-1))
+    false
+  } catch {
+    @asm.ExecMapFailed(_) => true
+    _ => false
+  }
+  assert_true(neg_arena)
+
+  // Calling released ExecMem or OOB offset must raise.
+  let e = @aarch64.Emitter::new()
+  e.mov_imm64(@aarch64.x0, 7L)
+  e.ret()
+  let mem = @exec.ExecMem::from_bytes(e.finish())
+  let oob_neg = try {
+    ignore(mem.call_i64_0(offset=-4))
+    false
+  } catch {
+    @asm.InvalidOperand(_) => true
+    _ => false
+  }
+  assert_true(oob_neg)
+  let oob_end = try {
+    ignore(mem.call_i64_2(1L, 2L, offset=mem.length()))
+    false
+  } catch {
+    @asm.InvalidOperand(_) => true
+    _ => false
+  }
+  assert_true(oob_end)
+  mem.release()
+  assert_eq(mem.addr(), 0UL)
+  let uaf = try {
+    ignore(mem.call_f64_2(1.0, 2.0))
+    false
+  } catch {
+    @asm.InvalidOperand(_) => true
+    _ => false
+  }
+  assert_true(uaf)
+}

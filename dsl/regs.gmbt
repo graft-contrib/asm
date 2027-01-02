@@ -1,0 +1,656 @@
+///|
+/// Width-indexed general-purpose register parameterized by ISA phantom tag `I`
+/// (`A64` / `X64`) and width phantom tag `W` (`W8` / `W16` / `W32` / `W64`).
+///
+/// Mixing registers across ISAs or widths in any width-checked operation is
+/// rejected at compile time.
+#derive(Eq, Hash, Debug)
+pub struct Reg[I, W] {
+  index : UInt32
+  _isa : I?
+  _width : W?
+}
+
+///|
+/// Register-class-indexed register handle parameterized by ISA `I`, register
+/// class `C` (`Gpr` / `Fp`), and width `W` (`W8` / `W16` / `W32` / `W64`).
+///
+/// Passing an `Fp` register to an integer ALU op or a `Gpr` register to a
+/// floating-point op is rejected at compile time.
+#derive(Eq, Hash, Debug)
+pub struct ClassReg[I, C, W] {
+  index : UInt32
+  _isa : I?
+  _class : C?
+  _width : W?
+}
+
+///|
+/// Typed 64-bit scalar floating-point register alias (`d0..d31` on `A64`, `xmm0..xmm15` on `X64`).
+pub type FpReg[I] = ClassReg[I, FpClass, W64]
+
+///|
+#doc(hidden)
+pub fn[I, W] make_reg(index : UInt32) -> Reg[I, W] {
+  { index, _isa: None, _width: None, }
+}
+
+///|
+#doc(hidden)
+pub fn[I, C, W] make_class_reg(index : UInt32) -> ClassReg[I, C, W] {
+  { index, _isa: None, _class: None, _width: None, }
+}
+
+///|
+/// Phantom SIB scale factor tags (`Scale1`, `Scale2`, `Scale4`, `Scale8`).
+#derive(Eq, Hash, Debug)
+pub(all) struct Scale1 {}
+
+///|
+#derive(Eq, Hash, Debug)
+pub(all) struct Scale2 {}
+
+///|
+#derive(Eq, Hash, Debug)
+pub(all) struct Scale4 {}
+
+///|
+#derive(Eq, Hash, Debug)
+pub(all) struct Scale8 {}
+
+///|
+/// Compile-time Match Type validating x86-64 SIB scale `const S` in `{1, 2, 4, 8}`.
+pub type ScaleOf[const S : Int] = match S {
+  1 => Scale1
+  2 => Scale2
+  4 => Scale4
+  8 => Scale8
+  _ => CompileError["asm/dsl: x86-64 SIB scale must be 1, 2, 4, or 8"]
+}
+
+///|
+/// Compile-time validated x86-64 SIB index register (statically excludes `rsp`, index 4).
+#valtype
+#derive(Eq, Hash, Debug)
+pub struct SibIndex {
+  gpr : @x86_64.Gpr
+}
+
+///|
+/// Compile-time validated x86-64 SIB scale factor (`Scale1`, `Scale2`, `Scale4`, or `Scale8`).
+#valtype
+#derive(Eq, Hash, Debug)
+pub struct SibScale[S] {
+  factor : Int32
+  _tag : S?
+}
+
+///|
+#doc(hidden)
+pub fn make_sib_index(gpr : @x86_64.Gpr) -> SibIndex {
+  SibIndex::{ gpr, }
+}
+
+///|
+#doc(hidden)
+pub fn[S] make_sib_scale(factor : Int32) -> SibScale[S] {
+  { factor, _tag: None, }
+}
+
+///|
+/// Constructs a compile-time validated 64-bit AArch64 ALU register `x0..x30`.
+/// Rejects out-of-range indices and `sp`/`xzr` at compile time.
+#graft.monomorph
+pub fn[const N : Int] a64_x() -> Reg[A64, W64] {
+  #inline match N >= 0 && N <= 30 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::a64_x: index must be in 0..=30 (excludes sp/xzr)",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated 32-bit AArch64 ALU register `w0..w30`.
+#graft.monomorph
+pub fn[const N : Int] a64_w() -> Reg[A64, W32] {
+  #inline match N >= 0 && N <= 30 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::a64_w: index must be in 0..=30 (excludes wsp/wzr)",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated 64-bit AArch64 FP register `d0..d31`.
+#graft.monomorph
+pub fn[const N : Int] a64_d() -> ClassReg[A64, FpClass, W64] {
+  #inline match N >= 0 && N <= 31 {
+    true => make_class_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::a64_d: AArch64 FP register index must be in 0..=31",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated 64-bit x86-64 register `r0..r15`.
+#graft.monomorph
+pub fn[const N : Int] x64_r64() -> Reg[X64, W64] {
+  #inline match N >= 0 && N <= 15 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::x64_r64: register index must be in 0..=15",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated 32-bit x86-64 register `r0d..r15d`.
+#graft.monomorph
+pub fn[const N : Int] x64_r32() -> Reg[X64, W32] {
+  #inline match N >= 0 && N <= 15 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::x64_r32: register index must be in 0..=15",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated 16-bit x86-64 register `ax..r15w`.
+#graft.monomorph
+pub fn[const N : Int] x64_r16() -> Reg[X64, W16] {
+  #inline match N >= 0 && N <= 15 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::x64_r16: register index must be in 0..=15",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated 8-bit x86-64 register `al..r15b`.
+#graft.monomorph
+pub fn[const N : Int] x64_r8() -> Reg[X64, W8] {
+  #inline match N >= 0 && N <= 15 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!("asm/dsl::x64_r8: register index must be in 0..=15")
+  }
+}
+
+///|
+/// Constructs a compile-time validated x86-64 XMM register `xmm0..xmm15`.
+#graft.monomorph
+pub fn[const N : Int] x64_xmm() -> ClassReg[X64, FpClass, W64] {
+  #inline match N >= 0 && N <= 15 {
+    true => make_class_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::x64_xmm: x86-64 XMM register index must be in 0..=15",
+      )
+  }
+}
+
+///|
+/// Constructs a width-indexed x86-64 GPR for any `const BITS` in `{8, 16, 32, 64}`
+/// via the `WidthFromBits[BITS]` Match Type.
+#graft.monomorph
+pub fn[const N : Int, const BITS : Int] x64_reg_bits() -> Reg[X64, WidthFromBits[BITS]] {
+  #inline match N >= 0 && N <= 15 {
+    true => make_reg(@tuple.const_int[N]().reinterpret_as_uint())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::x64_reg_bits: register index must be in 0..=15",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated x86-64 SIB index register (`0..15`, `N != 4`).
+/// Attempting `x64_sib_index[4]()` (`rsp`) is a compile-time constraint error.
+#graft.monomorph
+pub fn[const N : Int] x64_sib_index() -> SibIndex {
+  #inline match N >= 0 && N <= 15 && N != 4 {
+    true => make_sib_index(@x86_64.Gpr::from_index(@tuple.const_int[N]()))
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::x64_sib_index: index must be in 0..=15 and != 4 (rsp)",
+      )
+  }
+}
+
+///|
+/// Constructs a compile-time validated x86-64 SIB scale (`1`, `2`, `4`, or `8`),
+/// mapping `const S` to `SibScale[ScaleOf[S]]`.
+#graft.monomorph
+pub fn[const S : Int] sib_scale() -> SibScale[ScaleOf[S]] {
+  #inline match S == 1 || S == 2 || S == 4 || S == 8 {
+    true => make_sib_scale(@tuple.const_int[S]())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::sib_scale: SIB scale must be 1, 2, 4, or 8",
+      )
+  }
+}
+
+///|
+/// Predefined AArch64 64-bit register constants (`x0..x7`, `x16`, `x17`, `x29`, `x30`).
+pub let x0 : Reg[A64, W64] = make_reg(0U)
+
+///|
+pub let x1 : Reg[A64, W64] = make_reg(1U)
+
+///|
+pub let x2 : Reg[A64, W64] = make_reg(2U)
+
+///|
+pub let x3 : Reg[A64, W64] = make_reg(3U)
+
+///|
+pub let x4 : Reg[A64, W64] = make_reg(4U)
+
+///|
+pub let x5 : Reg[A64, W64] = make_reg(5U)
+
+///|
+pub let x6 : Reg[A64, W64] = make_reg(6U)
+
+///|
+pub let x7 : Reg[A64, W64] = make_reg(7U)
+
+///|
+pub let x16 : Reg[A64, W64] = make_reg(16U)
+
+///|
+pub let x17 : Reg[A64, W64] = make_reg(17U)
+
+///|
+pub let x29 : Reg[A64, W64] = make_reg(29U)
+
+///|
+pub let x30 : Reg[A64, W64] = make_reg(30U)
+
+///|
+/// Predefined AArch64 32-bit register constants (`w0..w3`).
+pub let w0 : Reg[A64, W32] = make_reg(0U)
+
+///|
+pub let w1 : Reg[A64, W32] = make_reg(1U)
+
+///|
+pub let w2 : Reg[A64, W32] = make_reg(2U)
+
+///|
+pub let w3 : Reg[A64, W32] = make_reg(3U)
+
+///|
+/// Predefined AArch64 scalar FP register constants (`d0..d3`).
+pub let d0 : ClassReg[A64, FpClass, W64] = make_class_reg(0U)
+
+///|
+pub let d1 : ClassReg[A64, FpClass, W64] = make_class_reg(1U)
+
+///|
+pub let d2 : ClassReg[A64, FpClass, W64] = make_class_reg(2U)
+
+///|
+pub let d3 : ClassReg[A64, FpClass, W64] = make_class_reg(3U)
+
+///|
+/// Predefined x86-64 64-bit register constants.
+pub let rax : Reg[X64, W64] = make_reg(0U)
+
+///|
+pub let rcx : Reg[X64, W64] = make_reg(1U)
+
+///|
+pub let rdx : Reg[X64, W64] = make_reg(2U)
+
+///|
+pub let rbx : Reg[X64, W64] = make_reg(3U)
+
+///|
+pub let rsp : Reg[X64, W64] = make_reg(4U)
+
+///|
+pub let rbp : Reg[X64, W64] = make_reg(5U)
+
+///|
+pub let rsi : Reg[X64, W64] = make_reg(6U)
+
+///|
+pub let rdi : Reg[X64, W64] = make_reg(7U)
+
+///|
+pub let r8 : Reg[X64, W64] = make_reg(8U)
+
+///|
+pub let r9 : Reg[X64, W64] = make_reg(9U)
+
+///|
+/// Predefined x86-64 32-bit, 16-bit, and 8-bit register constants.
+pub let eax : Reg[X64, W32] = make_reg(0U)
+
+///|
+pub let ecx : Reg[X64, W32] = make_reg(1U)
+
+///|
+pub let edx : Reg[X64, W32] = make_reg(2U)
+
+///|
+pub let edi : Reg[X64, W32] = make_reg(7U)
+
+///|
+pub let ax : Reg[X64, W16] = make_reg(0U)
+
+///|
+pub let al : Reg[X64, W8] = make_reg(0U)
+
+///|
+pub let cl : Reg[X64, W8] = make_reg(1U)
+
+///|
+/// Predefined x86-64 scalar FP register constants (`xmm0..xmm3`).
+pub let xmm0 : ClassReg[X64, FpClass, W64] = make_class_reg(0U)
+
+///|
+pub let xmm1 : ClassReg[X64, FpClass, W64] = make_class_reg(1U)
+
+///|
+pub let xmm2 : ClassReg[X64, FpClass, W64] = make_class_reg(2U)
+
+///|
+pub let xmm3 : ClassReg[X64, FpClass, W64] = make_class_reg(3U)
+
+///|
+/// Predefined x86-64 SIB index constants (architecturally excluding `rsp`).
+pub let sib_rax : SibIndex = make_sib_index(@x86_64.rax)
+
+///|
+pub let sib_rcx : SibIndex = make_sib_index(@x86_64.rcx)
+
+///|
+pub let sib_rdx : SibIndex = make_sib_index(@x86_64.rdx)
+
+///|
+pub let sib_rsi : SibIndex = make_sib_index(@x86_64.rsi)
+
+///|
+pub let sib_rdi : SibIndex = make_sib_index(@x86_64.rdi)
+
+///|
+/// Compile-time validated x86-64 SIB scale constructors (`Scale1`, `Scale2`, `Scale4`, `Scale8`).
+pub fn scale1() -> SibScale[Scale1] {
+  sib_scale[1]()
+}
+
+///|
+pub fn scale2() -> SibScale[Scale2] {
+  sib_scale[2]()
+}
+
+///|
+pub fn scale4() -> SibScale[Scale4] {
+  sib_scale[4]()
+}
+
+///|
+pub fn scale8() -> SibScale[Scale8] {
+  sib_scale[8]()
+}
+
+///|
+/// Runtime-checked AArch64 64-bit ALU register constructor (`0..=30`, excludes `sp`/`xzr`).
+pub fn a64_reg64(index : Int32) -> Reg[A64, W64] raise @asm.AsmError {
+  if index < 0 || index > 30 {
+    raise @asm.InvalidOperand(
+      @fmt.format!("a64_reg64 index {} out of range 0..30", index),
+    )
+  }
+  make_reg(index.reinterpret_as_uint())
+}
+
+///|
+/// Runtime-checked AArch64 32-bit ALU register constructor (`0..=30`, excludes `wsp`/`wzr`).
+pub fn a64_reg32(index : Int32) -> Reg[A64, W32] raise @asm.AsmError {
+  if index < 0 || index > 30 {
+    raise @asm.InvalidOperand(
+      @fmt.format!("a64_reg32 index {} out of range 0..30", index),
+    )
+  }
+  make_reg(index.reinterpret_as_uint())
+}
+
+///|
+/// Runtime-checked x86-64 64-bit register constructor (`0..=15`).
+pub fn x64_reg64(index : Int32) -> Reg[X64, W64] raise @asm.AsmError {
+  if index < 0 || index > 15 {
+    raise @asm.InvalidOperand(
+      @fmt.format!("x64_reg64 index {} out of range 0..15", index),
+    )
+  }
+  make_reg(index.reinterpret_as_uint())
+}
+
+///|
+/// Runtime-checked x86-64 32-bit register constructor (`0..=15`).
+pub fn x64_reg32(index : Int32) -> Reg[X64, W32] raise @asm.AsmError {
+  if index < 0 || index > 15 {
+    raise @asm.InvalidOperand(
+      @fmt.format!("x64_reg32 index {} out of range 0..15", index),
+    )
+  }
+  make_reg(index.reinterpret_as_uint())
+}
+
+///|
+/// Runtime-checked x86-64 SIB index constructor rejecting `rsp` (code 4).
+pub fn SibIndex::from_gpr(gpr : @x86_64.Gpr) -> SibIndex raise @asm.AsmError {
+  if gpr.code() == 4U {
+    raise @asm.InvalidOperand("rsp cannot be used as SIB index register")
+  }
+  make_sib_index(gpr)
+}
+
+///|
+/// Builds a compile-time SIB-safe x86-64 memory operand with any validated `SibScale[S]`.
+pub fn[S] sib_mem(
+  base : Reg[X64, W64],
+  index : SibIndex,
+  scale : SibScale[S],
+  disp~ : Int32 = 0,
+) -> @x86_64.Mem {
+  @x86_64.BaseIndexScaleDisp(
+    @x86_64.Gpr::from_index(base.index.reinterpret_as_int()),
+    index.gpr,
+    scale.factor,
+    disp,
+  )
+}
+
+///|
+/// Builds a compile-time SIB-safe x86-64 memory operand with scale `8`.
+pub fn sib_mem8(
+  base : Reg[X64, W64],
+  index : SibIndex,
+  scale : SibScale[Scale8],
+  disp~ : Int32 = 0,
+) -> @x86_64.Mem {
+  sib_mem(base, index, scale, disp~)
+}
+
+///|
+/// Builds a compile-time SIB-safe x86-64 memory operand with scale `4`.
+pub fn sib_mem4(
+  base : Reg[X64, W64],
+  index : SibIndex,
+  scale : SibScale[Scale4],
+  disp~ : Int32 = 0,
+) -> @x86_64.Mem {
+  sib_mem(base, index, scale, disp~)
+}
+
+///|
+/// Explicit width truncation view from 64-bit register to its 32-bit sub-register.
+pub fn[I] trunc64_to_32(r : Reg[I, W64]) -> Reg[I, W32] {
+  make_reg(r.index)
+}
+
+///|
+/// Explicit width truncation view from 32-bit x86-64 register to its 8-bit low byte.
+pub fn trunc32_to_8(r : Reg[X64, W32]) -> Reg[X64, W8] {
+  make_reg(r.index)
+}
+
+///|
+/// Explicit widening view from 32-bit register to its parent 64-bit register.
+pub fn[I] widen32_to_64(r : Reg[I, W32]) -> Reg[I, W64] {
+  make_reg(r.index)
+}
+
+///|
+/// Lifts a width-indexed GPR `Reg[I, W]` into a class-tagged `ClassReg[I, GprClass, W]`.
+pub fn[I, W] as_gpr_class(r : Reg[I, W]) -> ClassReg[I, GprClass, W] {
+  make_class_reg(r.index)
+}
+
+///|
+/// Projects a typed AArch64 GPR of any width `W` to raw `@aarch64.Gpr`.
+pub fn[W] a64_raw(r : Reg[A64, W]) -> @aarch64.Gpr {
+  @aarch64.Gpr::x(r.index.reinterpret_as_int())
+}
+
+///|
+/// Projects a typed AArch64 FP register to raw `@aarch64.Fpr`.
+pub fn a64_fp_raw(r : ClassReg[A64, FpClass, W64]) -> @aarch64.Fpr {
+  @aarch64.Fpr::d(r.index.reinterpret_as_int())
+}
+
+///|
+/// Projects a typed x86-64 GPR of any width `W` to raw `@x86_64.Gpr`.
+pub fn[W] x64_raw(r : Reg[X64, W]) -> @x86_64.Gpr {
+  @x86_64.Gpr::from_index(r.index.reinterpret_as_int())
+}
+
+///|
+/// Projects a typed x86-64 XMM register to raw `@x86_64.Xmm`.
+pub fn x64_fp_raw(r : ClassReg[X64, FpClass, W64]) -> @x86_64.Xmm {
+  @x86_64.Xmm::from_index(r.index.reinterpret_as_int())
+}
+
+///|
+/// Compile-time bit width query for `W8`/`W16`/`W32`/`W64`, driven by `WidthBits[W]`.
+#graft.monomorph
+pub fn[W] width_bits() -> Int32 {
+  #inline match WidthBits[W] {
+    8 => 8
+    16 => 16
+    32 => 32
+    64 => 64
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::width_bits: expected W8, W16, W32, or W64",
+      )
+  }
+}
+
+///|
+/// Compile-time byte width query for `W8`/`W16`/`W32`/`W64`, driven by `WidthBytes[W]`.
+#graft.monomorph
+pub fn[W] width_bytes() -> Int32 {
+  #inline match WidthBytes[W] {
+    1 => 1
+    2 => 2
+    4 => 4
+    8 => 8
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::width_bytes: expected W8, W16, W32, or W64",
+      )
+  }
+}
+
+///|
+/// Compile-time ISA-checked ALU width query via `AluWidthBits[I, W]`.
+/// Rejects invalid `(ISA, width)` combinations such as `(A64, W8)` at compile time.
+#graft.monomorph
+pub fn[I, W] isa_alu_width_bits() -> Int32 {
+  #inline match AluWidthBits[I, W] {
+    8 => 8
+    16 => 16
+    32 => 32
+    64 => 64
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::isa_alu_width_bits: unsupported ISA/width pair",
+      )
+  }
+}
+
+///|
+/// Rank-1 HKT functor over register-parameterized instruction operand tuples
+/// (used for virtual-to-physical register renaming passes).
+pub(open) trait OperandMap where Self[_] {
+  fn[A, B] map_regs(self : Self[A], f : (A) -> B) -> Self[B]
+}
+
+///|
+/// Three-operand ALU instruction operand bundle (`dst = lhs op rhs`).
+#derive(Eq, Debug)
+pub(all) struct TriOp[R] {
+  dst : R
+  lhs : R
+  rhs : R
+}
+
+///|
+/// Two-operand instruction operand bundle (`dst <- src`).
+#derive(Eq, Debug)
+pub(all) struct BinOp[R] {
+  dst : R
+  src : R
+}
+
+///|
+pub fn[A, B] TriOp::map_regs(self : TriOp[A], f : (A) -> B) -> TriOp[B] {
+  { dst: f(self.dst), lhs: f(self.lhs), rhs: f(self.rhs), }
+}
+
+///|
+pub fn[A, B] BinOp::map_regs(self : BinOp[A], f : (A) -> B) -> BinOp[B] {
+  { dst: f(self.dst), src: f(self.src), }
+}
+
+///|
+pub impl OperandMap for TriOp[_] {
+  fn[A, B] map_regs(self : TriOp[A], f : (A) -> B) -> TriOp[B] {
+    self.map_regs(f)
+  }
+}
+
+///|
+pub impl OperandMap for BinOp[_] {
+  fn[A, B] map_regs(self : BinOp[A], f : (A) -> B) -> BinOp[B] {
+    self.map_regs(f)
+  }
+}
+
+///|
+/// Renames all register operands in any HKT `OperandMap` container `F[A]` to `F[B]`.
+#graft.monomorph
+#graft.specialize(TriOp[_], BinOp[_])
+pub fn[F[_] : OperandMap, A, B] rename_operands(
+  op : F[A],
+  alloc : (A) -> B,
+) -> F[B] {
+  F::map_regs(op, alloc)
+}

@@ -1,0 +1,132 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/asm"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn align_buf(Int32, Byte, CodeBuf) -> Unit
+
+pub fn bind_here(Label, CodeBuf, LabelTable) -> Unit raise AsmError
+
+pub fn buf_pos(CodeBuf) -> Int32
+
+pub fn emit_bytes(Bytes, CodeBuf) -> Unit
+
+pub fn emit_i32_le(Int32, CodeBuf) -> Unit
+
+pub fn emit_u16_le(UInt32, CodeBuf) -> Unit
+
+pub fn emit_u32_le(UInt32, CodeBuf) -> Unit
+
+pub fn emit_u64_le(UInt64, CodeBuf) -> Unit
+
+pub fn emit_u8(Byte, CodeBuf) -> Unit
+
+pub fn fresh_label(LabelTable) -> Label
+
+pub fn record_fixup(Label, FixupKind, CodeBuf, LabelTable) -> Unit
+
+pub fn record_reloc(String, RelocKind, CodeBuf, RelocTable) -> Unit
+
+pub fn record_reloc_with_addend(String, RelocKind, Int32, CodeBuf, RelocTable) -> Unit
+
+pub fn resolve_labels(CodeBuf, LabelTable) -> Unit raise AsmError
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror AsmError {
+  UnboundLabel(Int32)
+  DuplicateLabel(Int32)
+  BranchOutOfRange(Int32)
+  InvalidImmediate(String)
+  InvalidOperand(String)
+  ExecMapFailed(Int32)
+}
+pub fn AsmError::message(Self) -> String
+
+// Types and methods
+type CodeBuf
+pub fn CodeBuf::align_to(Self, Int32, Byte) -> Unit
+pub fn CodeBuf::align_u32_le(Self, Int32, UInt32) -> Unit
+pub fn CodeBuf::clear(Self) -> Unit
+pub fn CodeBuf::emit_bytes(Self, Bytes) -> Unit
+pub fn CodeBuf::emit_i32_le(Self, Int32) -> Unit
+pub fn CodeBuf::emit_u16_le(Self, UInt32) -> Unit
+pub fn CodeBuf::emit_u32_le(Self, UInt32) -> Unit
+pub fn CodeBuf::emit_u64_le(Self, UInt64) -> Unit
+pub fn CodeBuf::emit_u8(Self, Byte) -> Unit
+pub fn CodeBuf::get_u16_le(Self, Int32) -> UInt32
+pub fn CodeBuf::get_u32_le(Self, Int32) -> UInt32
+pub fn CodeBuf::get_u64_le(Self, Int32) -> UInt64
+pub fn CodeBuf::get_u8(Self, Int32) -> Byte
+pub fn CodeBuf::length(Self) -> Int32
+pub fn CodeBuf::new(capacity? : Int32) -> Self
+pub fn CodeBuf::patch_u16_le(Self, Int32, UInt32) -> Unit
+pub fn CodeBuf::patch_u32_le(Self, Int32, UInt32) -> Unit
+pub fn CodeBuf::patch_u64_le(Self, Int32, UInt64) -> Unit
+pub fn CodeBuf::patch_u8(Self, Int32, Byte) -> Unit
+pub fn CodeBuf::pos(Self) -> Int32
+pub fn CodeBuf::to_bytes(Self) -> Bytes
+pub fn CodeBuf::to_fixed_array(Self) -> FixedArray[Byte]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FixupKind {
+  Arm64Branch26
+  Arm64CondBranch19
+  Arm64Tbz14
+  Arm64Adr21
+  Arm64LdrLit19
+  X86Rel32
+  X86Rel8
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct Label {
+  id : Int32
+}
+
+type LabelTable
+pub fn LabelTable::add_fixup(Self, Int32, Label, FixupKind) -> Unit
+pub fn LabelTable::bind(Self, Label, Int32) -> Unit raise AsmError
+pub fn LabelTable::clear(Self) -> Unit
+pub fn LabelTable::label_offset(Self, Label) -> Int32?
+pub fn LabelTable::new() -> Self
+pub fn LabelTable::new_label(Self) -> Label
+pub fn LabelTable::resolve(Self, CodeBuf) -> Unit raise AsmError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Reloc {
+  offset : Int32
+  symbol : String
+  kind : RelocKind
+  addend : Int32
+}
+pub fn Reloc::format_entry(Self) -> String
+pub fn Reloc::new(Int32, String, RelocKind, addend? : Int32) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum RelocKind {
+  Arm64Call26
+  Arm64AdrpPage21
+  Arm64AddLo12
+  X86CallRel32
+  X86RipRel32
+  Abs64
+}
+pub fn RelocKind::is_pc_relative(Self) -> Bool
+pub fn RelocKind::isa(Self) -> String
+pub fn RelocKind::name(Self) -> String
+pub fn RelocKind::patch_bytes(Self) -> Int32
+
+type RelocTable
+pub fn RelocTable::add(Self, Int32, String, RelocKind, addend? : Int32) -> Unit
+pub fn RelocTable::clear(Self) -> Unit
+pub fn RelocTable::entries(Self) -> Array[Reloc]
+pub fn RelocTable::length(Self) -> Int32
+pub fn RelocTable::new() -> Self
+
+// Type aliases
+
+// Traits

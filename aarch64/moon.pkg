@@ -1,0 +1,8 @@
+import {
+  "graft-contrib/asm",
+  "graft-contrib/asm/bounds",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

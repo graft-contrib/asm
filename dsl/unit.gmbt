@@ -1,0 +1,220 @@
+///|
+/// Structured `NamedTuple` descriptor for a single disassembled instruction.
+pub type InsnDesc = #(isa : String, offset : Int32, size : Int32, text : String)
+
+///|
+/// Structured `NamedTuple` descriptor for an external symbol relocation.
+pub type RelocDesc = #(
+  offset : Int32,
+  symbol : String,
+  kind : @asm.RelocKind,
+  addend : Int32,
+)
+
+///|
+/// Structured `NamedTuple` descriptor for a finalized, self-describing machine-code unit.
+pub type AsmUnit = #(
+  isa : String,
+  code : Bytes,
+  size : Int32,
+  relocs : Array[RelocDesc],
+  disasm : String,
+)
+
+///|
+/// Converts an `@asm.Reloc` into a structured `RelocDesc` `NamedTuple`.
+pub fn reloc_to_desc(r : @asm.Reloc) -> RelocDesc {
+  #(offset = r.offset, symbol = r.symbol, kind = r.kind, addend = r.addend)
+}
+
+///|
+/// Returns a copy of `desc` with an updated relocation `addend` via `NamedTuple`
+/// functional update `#(..desc, addend = ...)`.
+pub fn with_reloc_addend(
+  desc : #(
+    offset : Int32,
+    symbol : String,
+    kind : @asm.RelocKind,
+    addend : Int32,
+  ),
+  addend : Int32,
+) -> RelocDesc {
+  #(..desc, addend = addend)
+}
+
+///|
+/// Formats a concise one-line summary of an `AsmUnit` using partial `NamedTuple`
+/// pattern matching `let #(isa~, size~, relocs~, ..) = unit`.
+pub fn summarize_unit(unit : AsmUnit) -> String {
+  let #(isa~, size~, relocs~, ..) = unit
+  @fmt.format!("{} ({} bytes, {} relocs)", isa, size, relocs.length())
+}
+
+///|
+/// Monomorphized ISA-polymorphic emitter: compiles a linear
+/// portable sum-loop kernel `fn(cur, limit) -> sum(cur..limit)` to either
+/// AArch64 (`A64`) or x86-64 (`X64`) via `#graft.monomorph` and `#inline match`.
+#graft.monomorph
+fn[I] emit_sum_loop_unit(
+  acc : Reg[I, W64],
+  cur : Reg[I, W64],
+  limit : Reg[I, W64],
+  ret_reg : Reg[I, W64],
+) -> AsmUnit raise @asm.AsmError {
+  #inline match I {
+    A64 => {
+      given e : @aarch64.Emitter = @aarch64.Emitter::new()
+      let top = a64_label()
+      let done = a64_label()
+      a64_mov_imm64(acc, 0L)
+      a64_bind(top)
+      a64_cmp64(cur, limit)
+      a64_b_cond(.Ge, done)
+      a64_add64(acc, acc, cur)
+      a64_add_imm(cur, cur, 1)
+      a64_b(top)
+      a64_bind(done)
+      a64_mov64(ret_reg, acc)
+      a64_ret()
+      let code = a64_finish()
+      let relocs = e.relocs.entries().map(reloc_to_desc)
+      #(
+        isa = "aarch64",
+        code = code,
+        size = code.length(),
+        relocs = relocs,
+        disasm = @aarch64.disasm_bytes(code),
+      )
+    }
+    X64 => {
+      given e : @x86_64.Emitter = @x86_64.Emitter::new()
+      let top = x64_label()
+      let done = x64_label()
+      x64_mov_imm64(acc, 0L)
+      x64_bind(top)
+      x64_cmp64(cur, limit)
+      x64_jcc(.Ge, done)
+      x64_add64(acc, cur)
+      x64_add_imm(cur, 1)
+      x64_jmp(top)
+      x64_bind(done)
+      x64_mov64(ret_reg, acc)
+      x64_ret()
+      let code = x64_finish()
+      let relocs = e.relocs.entries().map(reloc_to_desc)
+      #(
+        isa = "x86_64",
+        code = code,
+        size = code.length(),
+        relocs = relocs,
+        disasm = @x86_64.disasm_bytes(code),
+      )
+    }
+    _ =>
+      @graft.compile_error!("asm/dsl::emit_sum_loop_unit: expected A64 or X64")
+  }
+}
+
+///|
+/// Decodes an AArch64 machine-code buffer into structured `InsnDesc` rows.
+pub fn decode_a64_insns(code : Bytes) -> Array[InsnDesc] {
+  let out : Array[InsnDesc] = []
+  let mut off = 0
+  while off + 4 <= code.length() {
+    let word : UInt32 = code[off].to_uint() | (code[off + 1].to_uint() << 8) |
+      (code[off + 2].to_uint() << 16) |
+      (code[off + 3].to_uint() << 24)
+    out.push(
+      #(
+        isa = "aarch64",
+        offset = off,
+        size = 4,
+        text = @aarch64.disasm_word(word, pc_offset=off),
+      ),
+    )
+    off += 4
+  }
+  out
+}
+
+///|
+/// Decodes an x86-64 machine-code buffer into structured `InsnDesc` rows.
+pub fn decode_x64_insns(code : Bytes) -> Array[InsnDesc] {
+  let out : Array[InsnDesc] = []
+  let mut pos = 0
+  while pos < code.length() {
+    let (text, step) = @x86_64.disasm_one(code, pos)
+    let safe_step = if step <= 0 { 1 } else { step }
+    out.push(#(isa = "x86_64", offset = pos, size = safe_step, text = text))
+    pos += safe_step
+  }
+  out
+}
+
+///|
+/// Thin-shell `#graft.monomorph` disassembly dispatcher mapping a finalized
+/// `Bytes` buffer into structured `Array[InsnDesc]` records for either
+/// `@aarch64.Emitter` or `@x86_64.Emitter`.
+#graft.monomorph
+pub fn[E] decode_unit_insns(code : Bytes) -> Array[InsnDesc] {
+  #inline match E {
+    @aarch64.Emitter => decode_a64_insns(code)
+    @x86_64.Emitter => decode_x64_insns(code)
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::decode_unit_insns: expected @aarch64.Emitter or @x86_64.Emitter",
+      )
+  }
+}
+
+///|
+/// Monomorphized AArch64 sum-loop compilation unit entrypoint.
+pub fn emit_sum_loop_a64(
+  acc : Reg[A64, W64],
+  cur : Reg[A64, W64],
+  limit : Reg[A64, W64],
+  ret_reg : Reg[A64, W64],
+) -> AsmUnit raise @asm.AsmError {
+  emit_sum_loop_unit[A64](acc, cur, limit, ret_reg)
+}
+
+///|
+/// Monomorphized x86-64 sum-loop compilation unit entrypoint.
+pub fn emit_sum_loop_x64(
+  acc : Reg[X64, W64],
+  cur : Reg[X64, W64],
+  limit : Reg[X64, W64],
+  ret_reg : Reg[X64, W64],
+) -> AsmUnit raise @asm.AsmError {
+  emit_sum_loop_unit[X64](acc, cur, limit, ret_reg)
+}
+
+///|
+/// ISA-polymorphic 3-register affine kernel (`dst = (lhs + rhs) - bias; ret`)
+/// dispatched directly through the associated-type `Isa` trait via `#graft.monomorph`.
+#graft.monomorph
+pub fn[I : Isa] emit_affine_unit(
+  isa : I,
+  dst_idx : UInt32,
+  lhs_idx : UInt32,
+  rhs_idx : UInt32,
+  bias_idx : UInt32,
+) -> AsmUnit raise @asm.AsmError {
+  let e = isa.new_emitter(128)
+  let dst = isa.raw_reg(dst_idx)
+  let lhs = isa.raw_reg(lhs_idx)
+  let rhs = isa.raw_reg(rhs_idx)
+  let bias = isa.raw_reg(bias_idx)
+  unwrap_outcome(isa.emit_add64(e, dst, lhs, rhs))
+  unwrap_outcome(isa.emit_sub64(e, dst, dst, bias))
+  unwrap_outcome(isa.emit_ret(e))
+  let code = unwrap_outcome(isa.emitter_finish(e))
+  let relocs = isa.emitter_relocs(e).map(reloc_to_desc)
+  #(
+    isa = isa.isa_name(),
+    code = code,
+    size = code.length(),
+    relocs = relocs,
+    disasm = isa.disasm(code),
+  )
+}

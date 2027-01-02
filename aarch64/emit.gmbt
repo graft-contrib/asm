@@ -1,0 +1,1097 @@
+///|
+/// AArch64 (A64) machine-code emitter backed by `@asm.CodeBuf`, `@asm.LabelTable`,
+/// and `@asm.RelocTable`.
+pub struct Emitter {
+  buf : @asm.CodeBuf
+  labels : @asm.LabelTable
+  relocs : @asm.RelocTable
+}
+
+///|
+pub fn Emitter::new(capacity~ : Int32 = 512) -> Emitter {
+  {
+    buf: @asm.CodeBuf::new(capacity~),
+    labels: @asm.LabelTable::new(),
+    relocs: @asm.RelocTable::new(),
+  }
+}
+
+///|
+pub fn Emitter::pos(self : Emitter) -> Int32 {
+  self.buf.pos()
+}
+
+///|
+pub fn Emitter::new_label(self : Emitter) -> @asm.Label {
+  self.labels.new_label()
+}
+
+///|
+pub fn Emitter::bind(
+  self : Emitter,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  self.labels.bind(label, self.buf.pos())
+}
+
+///|
+pub fn Emitter::align(self : Emitter, align : Int32) -> Unit {
+  self.buf.align_u32_le(align, 0xD503_201FU)
+}
+
+///|
+/// Resolves all deferred branch/address fixups and returns finalized machine code bytes.
+pub fn Emitter::finish(self : Emitter) -> Bytes raise @asm.AsmError {
+  self.labels.resolve(self.buf)
+  self.buf.to_bytes()
+}
+
+///|
+pub fn Emitter::emit_word(self : Emitter, word : UInt32) -> Unit {
+  self.buf.emit_u32_le(word)
+}
+
+///|
+fn check_no_sp(r : Gpr, op : String) -> Unit raise @asm.AsmError {
+  if r.is_sp() {
+    raise @asm.InvalidOperand(@fmt.format!("{} does not accept sp", op))
+  }
+}
+
+///|
+fn check_no_xzr(r : Gpr, op : String) -> Unit raise @asm.AsmError {
+  if r.is_xzr() {
+    raise @asm.InvalidOperand(@fmt.format!("{} does not accept xzr", op))
+  }
+}
+
+///|
+fn check_bitfield(
+  lsb : Int32,
+  width : Int32,
+  max_bits : Int32,
+) -> Unit raise @asm.AsmError {
+  if lsb < 0 || width < 1 || lsb + width > max_bits {
+    raise @asm.InvalidImmediate("bitfield out of range")
+  }
+}
+
+///|
+fn encode_pair_imm7(offset : Int32, op : String) -> UInt32 raise @asm.AsmError {
+  if !@bounds.is_valid_a64_pair_off(offset) {
+    raise @asm.InvalidImmediate(
+      @fmt.format!("{} offset out of range -512..504 (8-byte aligned)", op),
+    )
+  }
+  ((offset >> 3).reinterpret_as_uint() & 0x7FU) << 15
+}
+
+///|
+fn check_simm9(off : Int32, op : String) -> UInt32 raise @asm.AsmError {
+  if !@bounds.is_valid_a64_simm9(off) {
+    raise @asm.InvalidImmediate(
+      @fmt.format!("{} simm9 out of range -256..255", op),
+    )
+  }
+  off.reinterpret_as_uint() & 0x1FFU
+}
+
+// Data Processing — Immediate, Shifted, Shifts, Moves & Conditional Select
+
+///|
+pub fn Emitter::add(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.add_shifted(rd, rn, rm, .Lsl, 0)
+}
+
+///|
+pub fn Emitter::add_shifted(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+  shift : Shift,
+  amount : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "add")
+  check_no_sp(rn, "add")
+  check_no_sp(rm, "add")
+  if amount < 0 || amount > 63 {
+    raise @asm.InvalidImmediate("add shift out of range 0..63")
+  }
+  self.emit_word(
+    0x8B00_0000U | (shift.code() << 22) | (rm.code() << 16) |
+      (amount.reinterpret_as_uint() << 10) |
+      (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+fn Emitter::emit_addsub_imm(
+  self : Emitter,
+  base : UInt32,
+  rd : Gpr,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12 : Bool,
+  rd_allows_sp : Bool,
+  op : String,
+) -> Unit raise @asm.AsmError {
+  if rd_allows_sp { check_no_xzr(rd, op) } else { check_no_sp(rd, op) }
+  check_no_xzr(rn, op)
+  if !@bounds.is_valid_a64_imm12(imm12) {
+    raise @asm.InvalidImmediate(@fmt.format!("{} out of range 0..4095", op))
+  }
+  let sh : UInt32 = if shift12 { 1U << 22 } else { 0U }
+  self.emit_word(
+    base | sh | (imm12.reinterpret_as_uint() << 10) | (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::add_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  self.emit_addsub_imm(0x9100_0000U, rd, rn, imm12, shift12, true, "add_imm")
+}
+
+///|
+pub fn Emitter::adds_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  self.emit_addsub_imm(0xB100_0000U, rd, rn, imm12, shift12, false, "adds_imm")
+}
+
+///|
+pub fn Emitter::sub(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.sub_shifted(rd, rn, rm, .Lsl, 0)
+}
+
+///|
+pub fn Emitter::sub_shifted(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+  shift : Shift,
+  amount : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "sub")
+  check_no_sp(rn, "sub")
+  check_no_sp(rm, "sub")
+  if amount < 0 || amount > 63 {
+    raise @asm.InvalidImmediate("sub shift out of range 0..63")
+  }
+  self.emit_word(
+    0xCB00_0000U | (shift.code() << 22) | (rm.code() << 16) |
+      (amount.reinterpret_as_uint() << 10) |
+      (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::sub_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  self.emit_addsub_imm(0xD100_0000U, rd, rn, imm12, shift12, true, "sub_imm")
+}
+
+///|
+pub fn Emitter::subs_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  self.emit_addsub_imm(0xF100_0000U, rd, rn, imm12, shift12, false, "subs_imm")
+}
+
+///|
+pub fn Emitter::cmp(
+  self : Emitter,
+  rn : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.subs(xzr, rn, rm)
+}
+
+///|
+pub fn Emitter::cmp_shifted(
+  self : Emitter,
+  rn : Gpr,
+  rm : Gpr,
+  shift : Shift,
+  amount : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rn, "cmp_shifted")
+  check_no_sp(rm, "cmp_shifted")
+  if amount < 0 || amount > 63 {
+    raise @asm.InvalidImmediate("cmp shift out of range 0..63")
+  }
+  self.emit_word(
+    0xEB00_0000U | (shift.code() << 22) | (rm.code() << 16) |
+      (amount.reinterpret_as_uint() << 10) |
+      (rn.code() << 5) |
+      31U,
+  )
+}
+
+///|
+pub fn Emitter::cmp_imm(
+  self : Emitter,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  self.subs_imm(xzr, rn, imm12, shift12~)
+}
+
+///|
+pub fn Emitter::cmn_imm(
+  self : Emitter,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  self.adds_imm(xzr, rn, imm12, shift12~)
+}
+
+///|
+pub fn Emitter::neg(
+  self : Emitter,
+  rd : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.sub(rd, xzr, rm)
+}
+
+///|
+pub fn Emitter::negs(
+  self : Emitter,
+  rd : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.subs(rd, xzr, rm)
+}
+
+///|
+pub fn Emitter::mul(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.madd(rd, rn, rm, xzr)
+}
+
+///|
+pub fn Emitter::mvn_reg(
+  self : Emitter,
+  rd : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "mvn")
+  check_no_sp(rm, "mvn")
+  self.emit_word(0xAA20_0000U | (rm.code() << 16) | (31U << 5) | rd.code())
+}
+
+///|
+pub fn Emitter::tst_reg(
+  self : Emitter,
+  rn : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rn, "tst")
+  check_no_sp(rm, "tst")
+  self.emit_word(0xEA00_0000U | (rm.code() << 16) | (rn.code() << 5) | 31U)
+}
+
+///|
+fn Emitter::emit_logical_imm(
+  self : Emitter,
+  base : UInt32,
+  rd : Gpr,
+  rn : Gpr,
+  imm : UInt64,
+  op : String,
+) -> Unit raise @asm.AsmError {
+  check_no_xzr(rd, op)
+  check_no_sp(rn, op)
+  guard encode_logical_imm64(imm) is Some((n, immr, imms)) else {
+    raise @asm.InvalidImmediate(@fmt.format!("{} bitmask not encodable", op))
+  }
+  self.emit_word(
+    base | (n << 22) | (immr << 16) | (imms << 10) | (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::and_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm : UInt64,
+) -> Unit raise @asm.AsmError {
+  self.emit_logical_imm(0x9200_0000U, rd, rn, imm, "and_imm")
+}
+
+///|
+pub fn Emitter::orr_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm : UInt64,
+) -> Unit raise @asm.AsmError {
+  self.emit_logical_imm(0xB200_0000U, rd, rn, imm, "orr_imm")
+}
+
+///|
+pub fn Emitter::eor_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm : UInt64,
+) -> Unit raise @asm.AsmError {
+  self.emit_logical_imm(0xD200_0000U, rd, rn, imm, "eor_imm")
+}
+
+///|
+pub fn Emitter::bic_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm : UInt64,
+) -> Unit raise @asm.AsmError {
+  self.and_imm(rd, rn, imm.lnot())
+}
+
+///|
+pub fn Emitter::lsl_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "lsl_imm")
+  check_no_sp(rn, "lsl_imm")
+  if shift < 0 || shift > 63 {
+    raise @asm.InvalidImmediate("lsl_imm shift out of range 0..63")
+  }
+  let immr = ((64 - shift) & 63).reinterpret_as_uint()
+  let imms = (63 - shift).reinterpret_as_uint()
+  self.emit_word(
+    0xD340_0000U | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::lsr_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "lsr_imm")
+  check_no_sp(rn, "lsr_imm")
+  if shift < 0 || shift > 63 {
+    raise @asm.InvalidImmediate("lsr_imm shift out of range 0..63")
+  }
+  let immr = shift.reinterpret_as_uint()
+  self.emit_word(0xD340_FC00U | (immr << 16) | (rn.code() << 5) | rd.code())
+}
+
+///|
+pub fn Emitter::asr_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "asr_imm")
+  check_no_sp(rn, "asr_imm")
+  if shift < 0 || shift > 63 {
+    raise @asm.InvalidImmediate("asr_imm shift out of range 0..63")
+  }
+  let immr = shift.reinterpret_as_uint()
+  self.emit_word(0x9340_FC00U | (immr << 16) | (rn.code() << 5) | rd.code())
+}
+
+///|
+pub fn Emitter::csel(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+  cond : Cond,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "csel")
+  check_no_sp(rn, "csel")
+  check_no_sp(rm, "csel")
+  self.emit_word(
+    0x9A80_0000U | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::csinc(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+  cond : Cond,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "csinc")
+  check_no_sp(rn, "csinc")
+  check_no_sp(rm, "csinc")
+  self.emit_word(
+    0x9A80_0400U | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::cset(
+  self : Emitter,
+  rd : Gpr,
+  cond : Cond,
+) -> Unit raise @asm.AsmError {
+  self.csinc(rd, xzr, xzr, cond.invert())
+}
+
+///|
+pub fn Emitter::mov(
+  self : Emitter,
+  rd : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  if rd.is_sp() || rm.is_sp() {
+    self.add_imm(rd, rm, 0)
+  } else {
+    self.orr_reg(rd, xzr, rm)
+  }
+}
+
+///|
+/// Materializes any 64-bit integer into `rd` using the shortest sequence (1..4 insns).
+pub fn Emitter::mov_imm64(
+  self : Emitter,
+  rd : Gpr,
+  val : Int64,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "mov_imm64")
+  let u = val.reinterpret_as_uint64()
+  if u == 0UL {
+    self.movz(rd, 0U)
+    return
+  }
+  if u == 0xFFFF_FFFF_FFFF_FFFFUL {
+    self.movn(rd, 0U)
+    return
+  }
+  let p0 = (u & 0xFFFFUL).to_uint()
+  let p1 = ((u >> 16) & 0xFFFFUL).to_uint()
+  let p2 = ((u >> 32) & 0xFFFFUL).to_uint()
+  let p3 = ((u >> 48) & 0xFFFFUL).to_uint()
+  let parts : FixedArray[UInt32] = [p0, p1, p2, p3]
+  let mut zeros = 0
+  let mut ones = 0
+  for i in 0..<4 {
+    if parts[i] == 0U {
+      zeros += 1
+    } else if parts[i] == 0xFFFFU {
+      ones += 1
+    }
+  }
+  if ones > zeros {
+    let mut emitted = false
+    for i in 0..<4 {
+      if parts[i] != 0xFFFFU {
+        if !emitted {
+          self.movn(rd, parts[i].lnot() & 0xFFFFU, hw=i)
+          emitted = true
+        } else {
+          self.movk(rd, parts[i], hw=i)
+        }
+      }
+    }
+    return
+  }
+  if zeros < 3 && encode_logical_imm64(u) is Some(_) {
+    self.orr_imm(rd, xzr, u)
+    return
+  }
+  let mut emitted = false
+  for i in 0..<4 {
+    if parts[i] != 0U {
+      if !emitted {
+        self.movz(rd, parts[i], hw=i)
+        emitted = true
+      } else {
+        self.movk(rd, parts[i], hw=i)
+      }
+    }
+  }
+}
+
+///|
+pub fn Emitter::cmp_w(
+  self : Emitter,
+  rn : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.subs_w(xzr, rn, rm)
+}
+
+///|
+pub fn Emitter::cmp_w_imm(
+  self : Emitter,
+  rn : Gpr,
+  imm12 : Int32,
+  shift12~ : Bool = false,
+) -> Unit raise @asm.AsmError {
+  check_no_xzr(rn, "cmp_w_imm")
+  if imm12 < 0 || imm12 > 4095 {
+    raise @asm.InvalidImmediate("cmp_w_imm out of range 0..4095")
+  }
+  let sh = if shift12 { 1U << 22 } else { 0U }
+  self.emit_word(
+    0x7100_001FU | sh | (imm12.reinterpret_as_uint() << 10) | (rn.code() << 5),
+  )
+}
+
+///|
+pub fn Emitter::mov_w(
+  self : Emitter,
+  rd : Gpr,
+  rm : Gpr,
+) -> Unit raise @asm.AsmError {
+  self.orr_w(rd, xzr, rm)
+}
+
+///|
+pub fn Emitter::lsr_w_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "lsr_w_imm")
+  check_no_sp(rn, "lsr_w_imm")
+  if shift < 0 || shift > 31 {
+    raise @asm.InvalidImmediate("lsr_w_imm shift out of range 0..31")
+  }
+  self.emit_word(
+    0x5300_7C00U | (shift.reinterpret_as_uint() << 16) | (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::lsl_w_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "lsl_w_imm")
+  check_no_sp(rn, "lsl_w_imm")
+  if shift < 0 || shift > 31 {
+    raise @asm.InvalidImmediate("lsl_w_imm shift out of range 0..31")
+  }
+  let immr = ((32 - shift) & 31).reinterpret_as_uint()
+  let imms = (31 - shift).reinterpret_as_uint()
+  self.emit_word(
+    0x5300_0000U | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code(),
+  )
+}
+
+///|
+pub fn Emitter::asr_w_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "asr_w_imm")
+  check_no_sp(rn, "asr_w_imm")
+  if shift < 0 || shift > 31 {
+    raise @asm.InvalidImmediate("asr_w_imm shift out of range 0..31")
+  }
+  self.emit_word(
+    0x1300_7C00U | (shift.reinterpret_as_uint() << 16) | (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+///|
+/// 32-bit rotate right immediate: `ror wd, wn, #shift` (0..31).
+pub fn Emitter::ror_w_imm(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "ror_w_imm")
+  check_no_sp(rn, "ror_w_imm")
+  if shift < 0 || shift > 31 {
+    raise @asm.InvalidImmediate("ror_w_imm shift out of range 0..31")
+  }
+  self.emit_word(
+    0x1380_0000U | (rn.code() << 16) | (shift.reinterpret_as_uint() << 10) |
+      (rn.code() << 5) |
+      rd.code(),
+  )
+}
+
+// Branches, Relocations & System
+
+///|
+/// Encodes a PC-relative unconditional branch `B imm26` for a signed byte offset.
+pub fn encode_b_rel(byte_offset : Int32) -> UInt32 raise @asm.AsmError {
+  if !@bounds.is_valid_a64_b_rel(byte_offset) {
+    if (byte_offset & 3) != 0 {
+      raise @asm.InvalidImmediate("aarch64 B target must be 4-byte aligned")
+    }
+    raise @asm.InvalidImmediate(
+      @fmt.format!("aarch64 B offset out of +/-128MB range: {}", byte_offset),
+    )
+  }
+  0x1400_0000U | ((byte_offset >> 2).reinterpret_as_uint() & 0x03FF_FFFFU)
+}
+
+///|
+pub fn Emitter::b(self : Emitter, label : @asm.Label) -> Unit {
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64Branch26)
+  self.emit_word(0x1400_0000U)
+}
+
+///|
+pub fn Emitter::bl(self : Emitter, label : @asm.Label) -> Unit {
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64Branch26)
+  self.emit_word(0x9400_0000U)
+}
+
+///|
+pub fn Emitter::b_cond(
+  self : Emitter,
+  cond : Cond,
+  label : @asm.Label,
+) -> Unit {
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64CondBranch19)
+  self.emit_word(0x5400_0000U | cond.code())
+}
+
+///|
+pub fn Emitter::cbz(
+  self : Emitter,
+  rt : Gpr,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "cbz")
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64CondBranch19)
+  self.emit_word(0xB400_0000U | rt.code())
+}
+
+///|
+pub fn Emitter::cbnz(
+  self : Emitter,
+  rt : Gpr,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "cbnz")
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64CondBranch19)
+  self.emit_word(0xB500_0000U | rt.code())
+}
+
+///|
+pub fn Emitter::cbz_w(
+  self : Emitter,
+  rt : Gpr,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "cbz_w")
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64CondBranch19)
+  self.emit_word(0x3400_0000U | rt.code())
+}
+
+///|
+pub fn Emitter::cbnz_w(
+  self : Emitter,
+  rt : Gpr,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "cbnz_w")
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64CondBranch19)
+  self.emit_word(0x3500_0000U | rt.code())
+}
+
+///|
+pub fn Emitter::tbz(
+  self : Emitter,
+  rt : Gpr,
+  bit : Int32,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "tbz")
+  if bit < 0 || bit > 63 {
+    raise @asm.InvalidImmediate("tbz bit out of range 0..63")
+  }
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64Tbz14)
+  let b5 = ((bit >> 5) & 1).reinterpret_as_uint()
+  let b40 = (bit & 31).reinterpret_as_uint()
+  self.emit_word(0x3600_0000U | (b5 << 31) | (b40 << 19) | rt.code())
+}
+
+///|
+pub fn Emitter::tbnz(
+  self : Emitter,
+  rt : Gpr,
+  bit : Int32,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "tbnz")
+  if bit < 0 || bit > 63 {
+    raise @asm.InvalidImmediate("tbnz bit out of range 0..63")
+  }
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64Tbz14)
+  let b5 = ((bit >> 5) & 1).reinterpret_as_uint()
+  let b40 = (bit & 31).reinterpret_as_uint()
+  self.emit_word(0x3700_0000U | (b5 << 31) | (b40 << 19) | rt.code())
+}
+
+///|
+pub fn Emitter::br(self : Emitter, rn : Gpr) -> Unit raise @asm.AsmError {
+  check_no_sp(rn, "br")
+  self.emit_word(0xD61F_0000U | (rn.code() << 5))
+}
+
+///|
+pub fn Emitter::blr(self : Emitter, rn : Gpr) -> Unit raise @asm.AsmError {
+  check_no_sp(rn, "blr")
+  self.emit_word(0xD63F_0000U | (rn.code() << 5))
+}
+
+///|
+pub fn Emitter::ret(
+  self : Emitter,
+  rn~ : Gpr = x30,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rn, "ret")
+  self.emit_word(0xD65F_0000U | (rn.code() << 5))
+}
+
+///|
+pub fn Emitter::adr(
+  self : Emitter,
+  rd : Gpr,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "adr")
+  self.labels.add_fixup(self.buf.pos(), label, @asm.Arm64Adr21)
+  self.emit_word(0x1000_0000U | rd.code())
+}
+
+///|
+pub fn Emitter::nop(self : Emitter) -> Unit {
+  self.emit_word(0xD503_201FU)
+}
+
+///|
+pub fn Emitter::brk(self : Emitter, imm16~ : UInt32 = 0U) -> Unit {
+  self.emit_word(0xD420_0000U | ((imm16 & 0xFFFFU) << 5))
+}
+
+///|
+pub fn Emitter::dmb_ish(self : Emitter) -> Unit {
+  self.emit_word(0xD503_3BBFU)
+}
+
+///|
+pub fn Emitter::bl_extern(self : Emitter, symbol : String) -> Unit {
+  self.relocs.add(self.buf.pos(), symbol, @asm.Arm64Call26)
+  self.emit_word(0x9400_0000U)
+}
+
+///|
+pub fn Emitter::adrp_extern(
+  self : Emitter,
+  rd : Gpr,
+  symbol : String,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "adrp")
+  self.relocs.add(self.buf.pos(), symbol, @asm.Arm64AdrpPage21)
+  self.emit_word(0x9000_0000U | rd.code())
+}
+
+///|
+pub fn Emitter::add_lo12_extern(
+  self : Emitter,
+  rd : Gpr,
+  rn : Gpr,
+  symbol : String,
+) -> Unit raise @asm.AsmError {
+  check_no_xzr(rd, "add_lo12")
+  check_no_xzr(rn, "add_lo12")
+  self.relocs.add(self.buf.pos(), symbol, @asm.Arm64AddLo12)
+  self.emit_word(0x9100_0000U | (rn.code() << 5) | rd.code())
+}
+
+// Dual-Mode 64-bit Load/Store & Unified Addr Dispatch
+
+///|
+fn Emitter::emit_scaled_or_unscaled_64(
+  self : Emitter,
+  scaled_op : UInt32,
+  unscaled_op : UInt32,
+  rt_code : UInt32,
+  rn : Gpr,
+  offset : Int32,
+  op : String,
+) -> Unit raise @asm.AsmError {
+  check_no_xzr(rn, op)
+  if @bounds.is_valid_a64_uimm64_off(offset) {
+    self.emit_word(
+      scaled_op | ((offset >> 3).reinterpret_as_uint() << 10) |
+        (rn.code() << 5) |
+        rt_code,
+    )
+  } else if @bounds.is_valid_a64_simm9(offset) {
+    self.emit_word(
+      unscaled_op | ((offset.reinterpret_as_uint() & 0x1FFU) << 12) |
+        (rn.code() << 5) |
+        rt_code,
+    )
+  } else {
+    raise @asm.InvalidImmediate(
+      @fmt.format!("{} offset out of range: {}", op, offset),
+    )
+  }
+}
+
+///|
+pub fn Emitter::ldr_imm(
+  self : Emitter,
+  rt : Gpr,
+  rn : Gpr,
+  offset : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "ldr_imm")
+  self.emit_scaled_or_unscaled_64(
+    0xF940_0000U,
+    0xF840_0000U,
+    rt.code(),
+    rn,
+    offset,
+    "ldr_imm",
+  )
+}
+
+///|
+pub fn Emitter::str_imm(
+  self : Emitter,
+  rt : Gpr,
+  rn : Gpr,
+  offset : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rt, "str_imm")
+  self.emit_scaled_or_unscaled_64(
+    0xF900_0000U,
+    0xF800_0000U,
+    rt.code(),
+    rn,
+    offset,
+    "str_imm",
+  )
+}
+
+///|
+pub fn Emitter::ldr_d_imm(
+  self : Emitter,
+  dt : Fpr,
+  rn : Gpr,
+  offset : Int32,
+) -> Unit raise @asm.AsmError {
+  self.emit_scaled_or_unscaled_64(
+    0xFD40_0000U,
+    0xFC40_0000U,
+    dt.code(),
+    rn,
+    offset,
+    "ldr_d_imm",
+  )
+}
+
+///|
+pub fn Emitter::str_d_imm(
+  self : Emitter,
+  dt : Fpr,
+  rn : Gpr,
+  offset : Int32,
+) -> Unit raise @asm.AsmError {
+  self.emit_scaled_or_unscaled_64(
+    0xFD00_0000U,
+    0xFC00_0000U,
+    dt.code(),
+    rn,
+    offset,
+    "str_d_imm",
+  )
+}
+
+///|
+pub fn Emitter::ldr_addr(
+  self : Emitter,
+  width : Width,
+  rt : Gpr,
+  addr : Addr,
+) -> Unit raise @asm.AsmError {
+  match (width, addr) {
+    (W64, Base(rn)) => self.ldr_imm(rt, rn, 0)
+    (W32, Base(rn)) => self.ldr_w_imm(rt, rn, 0)
+    (W64, BaseOff(rn, off)) =>
+      if off >= 0 && (off & 7) == 0 && off <= 32760 {
+        self.ldr_imm(rt, rn, off)
+      } else {
+        self.ldur(rt, rn, off)
+      }
+    (W32, BaseOff(rn, off)) =>
+      if off >= 0 && (off & 3) == 0 && off <= 16380 {
+        self.ldr_w_imm(rt, rn, off)
+      } else {
+        self.ldur_w(rt, rn, off)
+      }
+    (W64, PreIdx(rn, off)) => self.ldr_pre(rt, rn, off)
+    (W64, PostIdx(rn, off)) => self.ldr_post(rt, rn, off)
+    (W32, PostIdx(rn, off)) => self.ldr_w_post(rt, rn, off)
+    (W64, RegOff(rn, rm, 3)) => self.ldr_reg_lsl3(rt, rn, rm)
+    (W32, RegOff(rn, rm, 2)) => self.ldr_w_reg_lsl2(rt, rn, rm)
+    _ => raise @asm.InvalidOperand("unsupported ldr_addr form")
+  }
+}
+
+///|
+pub fn Emitter::str_addr(
+  self : Emitter,
+  width : Width,
+  rt : Gpr,
+  addr : Addr,
+) -> Unit raise @asm.AsmError {
+  match (width, addr) {
+    (W64, Base(rn)) => self.str_imm(rt, rn, 0)
+    (W32, Base(rn)) => self.str_w_imm(rt, rn, 0)
+    (W64, BaseOff(rn, off)) =>
+      if off >= 0 && (off & 7) == 0 && off <= 32760 {
+        self.str_imm(rt, rn, off)
+      } else {
+        self.stur(rt, rn, off)
+      }
+    (W32, BaseOff(rn, off)) =>
+      if off >= 0 && (off & 3) == 0 && off <= 16380 {
+        self.str_w_imm(rt, rn, off)
+      } else {
+        self.stur_w(rt, rn, off)
+      }
+    (W64, PreIdx(rn, off)) => self.str_pre(rt, rn, off)
+    (W64, PostIdx(rn, off)) => self.str_post(rt, rn, off)
+    (W64, RegOff(rn, rm, 3)) => self.str_reg_lsl3(rt, rn, rm)
+    (W32, RegOff(rn, rm, 2)) => self.str_w_reg_lsl2(rt, rn, rm)
+    _ => raise @asm.InvalidOperand("unsupported str_addr form")
+  }
+}
+
+// Scalar FP Special & NEON Vector Special
+
+///|
+pub fn Emitter::fmov_d_imm(
+  self : Emitter,
+  dd : Fpr,
+  val : Double,
+) -> Unit raise @asm.AsmError {
+  guard encode_fmov_imm64(val) is Some(imm8) else {
+    raise @asm.InvalidImmediate("fmov_d_imm value not encodable")
+  }
+  self.emit_word(0x1E60_1000U | (imm8 << 13) | dd.code())
+}
+
+///|
+pub fn Emitter::fcmp(self : Emitter, dn : Fpr, dm : Fpr) -> Unit {
+  self.emit_word(0x1E60_2000U | (dm.code() << 16) | (dn.code() << 5))
+}
+
+///|
+pub fn Emitter::fcmp_zero(self : Emitter, dn : Fpr) -> Unit {
+  self.emit_word(0x1E60_2008U | (dn.code() << 5))
+}
+
+///|
+pub fn Emitter::fcsel(
+  self : Emitter,
+  dd : Fpr,
+  dn : Fpr,
+  dm : Fpr,
+  cond : Cond,
+) -> Unit {
+  self.emit_word(
+    0x1E60_0C00U | (dm.code() << 16) | (cond.code() << 12) | (dn.code() << 5) |
+      dd.code(),
+  )
+}
+
+///|
+pub fn Emitter::dup_16b(
+  self : Emitter,
+  vd : VReg,
+  rn : Gpr,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rn, "dup_16b")
+  self.emit_word(0x4E01_0C00U | (rn.code() << 5) | vd.code())
+}
+
+///|
+pub fn Emitter::addv_16b(self : Emitter, vd : VReg, vn : VReg) -> Unit {
+  self.emit_word(0x4E31_B800U | (vn.code() << 5) | vd.code())
+}
+
+///|
+pub fn Emitter::umov_d(
+  self : Emitter,
+  rd : Gpr,
+  vn : VReg,
+  lane : Int32,
+) -> Unit raise @asm.AsmError {
+  check_no_sp(rd, "umov_d")
+  if lane != 0 && lane != 1 {
+    raise @asm.InvalidImmediate("umov_d lane must be 0 or 1")
+  }
+  self.emit_word(
+    0x4E08_3C00U | (lane.reinterpret_as_uint() << 20) | (vn.code() << 5) |
+      rd.code(),
+  )
+}

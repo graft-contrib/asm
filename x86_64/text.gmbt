@@ -1,0 +1,162 @@
+///|
+/// Typed x86-64 GAS AT&T `.S` text emitter sharing `Gpr`, `Xmm`, `Cond`,
+/// `Mem`, and `Width` with the binary `Emitter`.
+struct TextEmitter {
+  sb : StringBuilder
+}
+
+///|
+pub fn TextEmitter::new() -> TextEmitter {
+  { sb: StringBuilder(), }
+}
+
+///|
+pub fn TextEmitter::finish(self : TextEmitter) -> String {
+  self.sb.to_string()
+}
+
+///|
+fn TextEmitter::line(self : TextEmitter, s : String) -> Unit {
+  self.sb.write_string("    ")
+  self.sb.write_string(s)
+  self.sb.write_char('\n')
+}
+
+///|
+fn fmt_mem_att(mem : Mem) -> String {
+  match mem {
+    BaseDisp(b, 0) => @fmt.format!("(%{})", b.name())
+    BaseDisp(b, d) => @fmt.format!("{}(%{})", d, b.name())
+    BaseIndexScaleDisp(b, i, s, 0) =>
+      @fmt.format!("(%{}, %{}, {})", b.name(), i.name(), s)
+    BaseIndexScaleDisp(b, i, s, d) =>
+      @fmt.format!("{}(%{}, %{}, {})", d, b.name(), i.name(), s)
+    RipRel(d) => @fmt.format!("{}(%rip)", d)
+  }
+}
+
+///|
+pub fn TextEmitter::raw(self : TextEmitter, text : String) -> Unit {
+  self.sb.write_string(text)
+  self.sb.write_char('\n')
+}
+
+///|
+pub fn TextEmitter::comment(self : TextEmitter, msg : String) -> Unit {
+  self.sb.write_string("// ")
+  self.sb.write_string(msg)
+  self.sb.write_char('\n')
+}
+
+///|
+pub fn TextEmitter::text_section(self : TextEmitter) -> Unit {
+  self.raw(".text")
+}
+
+///|
+pub fn TextEmitter::rodata_section(self : TextEmitter) -> Unit {
+  self.raw(".section .rodata")
+}
+
+///|
+pub fn TextEmitter::p2align(self : TextEmitter, pow2 : Int32) -> Unit {
+  self.raw(@fmt.format!(".p2align {}", pow2))
+}
+
+///|
+pub fn TextEmitter::globl_fn(self : TextEmitter, name : String) -> Unit {
+  self.raw(@fmt.format!(".globl {}", name))
+  self.raw(@fmt.format!(".type {}, @function", name))
+  self.raw(@fmt.format!("{}:", name))
+}
+
+///|
+pub fn TextEmitter::label(self : TextEmitter, name : String) -> Unit {
+  self.raw(@fmt.format!("{}:", name))
+}
+
+///|
+pub fn TextEmitter::rel32_table(
+  self : TextEmitter,
+  base_label : String,
+  targets : Array[String],
+  pad_to~ : Int32 = 0,
+  pad_label~ : String = "",
+) -> Unit {
+  self.label(base_label)
+  for t in targets {
+    self.line(@fmt.format!(".long {} - {}", t, base_label))
+  }
+  let rem = pad_to - targets.length()
+  if rem > 0 && pad_label.length() > 0 {
+    self.line(@fmt.format!(".rept {}", rem))
+    self.line(@fmt.format!(".long {} - {}", pad_label, base_label))
+    self.line(".endr")
+  }
+}
+
+///|
+// Declarative AT&T GAS text emitter methods generated at compile time.
+const X64TextTable = @isa_gen.x64_text_table! {
+  gpr1: pushq, pushq;
+  gpr1: popq, popq ;
+  gpr2: movq_rr, movq ;
+  gpr2: addq_rr, addq ;
+  gpr2: subq_rr, subq ;
+  gpr2: cmpq_rr, cmpq , rhs, lhs;
+  sym1: call_sym, call ;
+  sym1: jmp_label, jmp  ;
+}
+
+///|
+pub fn TextEmitter::movq_mr(self : TextEmitter, src : Mem, dst : Gpr) -> Unit {
+  self.line(@fmt.format!("movq  {}, %{}", fmt_mem_att(src), dst.name()))
+}
+
+///|
+pub fn TextEmitter::movq_rm(self : TextEmitter, src : Gpr, dst : Mem) -> Unit {
+  self.line(@fmt.format!("movq  %{}, {}", src.name(), fmt_mem_att(dst)))
+}
+
+///|
+pub fn TextEmitter::movl_mr(self : TextEmitter, src : Mem, dst : Gpr) -> Unit {
+  self.line(@fmt.format!("movl  {}, %{}", fmt_mem_att(src), dst.name32()))
+}
+
+///|
+pub fn TextEmitter::leaq_rip(
+  self : TextEmitter,
+  sym : String,
+  dst : Gpr,
+) -> Unit {
+  self.line(@fmt.format!("leaq  {}(%rip), %{}", sym, dst.name()))
+}
+
+///|
+pub fn TextEmitter::addq_ir(
+  self : TextEmitter,
+  imm : Int32,
+  dst : Gpr,
+) -> Unit {
+  self.line(@fmt.format!("addq  ${}, %{}", imm, dst.name()))
+}
+
+///|
+pub fn TextEmitter::jmp_r(self : TextEmitter, r : Gpr) -> Unit {
+  self.line(@fmt.format!("jmp   *%{}", r.name()))
+}
+
+///|
+pub fn TextEmitter::ret(self : TextEmitter) -> Unit {
+  self.line("ret")
+}
+
+///|
+pub fn TextEmitter::pcmpeqb(self : TextEmitter, src : Xmm, dst : Xmm) -> Unit {
+  self.line(@fmt.format!("pcmpeqb %{}, %{}", src.name(), dst.name()))
+}
+
+///|
+pub fn TextEmitter::pmovmskb(self : TextEmitter, src : Xmm, dst : Gpr) -> Unit {
+  self.line(@fmt.format!("pmovmskb %{}, %{}", src.name(), dst.name32()))
+}

@@ -1,0 +1,718 @@
+///|
+/// Phantom-ISA-indexed fluent assembly buffer parameterized by ISA tag `I` and
+/// its native backend emitter `E`. Zero runtime tags or indirection.
+pub struct AsmBuf[I, E] {
+  emitter : E
+  _isa : I?
+}
+
+///|
+/// Concrete AArch64 fluent typed assembly buffer (`using (buf : A64Buf)`).
+pub type A64Buf = AsmBuf[A64, @aarch64.Emitter]
+
+///|
+/// Concrete x86-64 fluent typed assembly buffer (`using (buf : X64Buf)`).
+pub type X64Buf = AsmBuf[X64, @x86_64.Emitter]
+
+///|
+/// Constructs a fresh AArch64 typed `AsmBuf`.
+pub fn a64_buf(capacity~ : Int32 = 512) -> A64Buf {
+  { emitter: @aarch64.Emitter::new(capacity~), _isa: None, }
+}
+
+///|
+/// Constructs a fresh x86-64 typed `AsmBuf`.
+pub fn x64_buf(capacity~ : Int32 = 512) -> X64Buf {
+  { emitter: @x86_64.Emitter::new(capacity~), _isa: None, }
+}
+
+///|
+#doc(hidden)
+pub fn x64_emit_add64(
+  e : @x86_64.Emitter,
+  dst : @x86_64.Gpr,
+  lhs : @x86_64.Gpr,
+  rhs : @x86_64.Gpr,
+) -> Unit {
+  if dst == lhs {
+    e.add_rr(dst, rhs)
+  } else if dst == rhs {
+    e.add_rr(dst, lhs)
+  } else {
+    e.mov_rr(dst, lhs)
+    e.add_rr(dst, rhs)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn x64_emit_add32(
+  e : @x86_64.Emitter,
+  dst : @x86_64.Gpr,
+  lhs : @x86_64.Gpr,
+  rhs : @x86_64.Gpr,
+) -> Unit {
+  if dst == lhs {
+    e.add32_rr(dst, rhs)
+  } else if dst == rhs {
+    e.add32_rr(dst, lhs)
+  } else {
+    e.mov32_rr(dst, lhs)
+    e.add32_rr(dst, rhs)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn x64_emit_fadd(
+  e : @x86_64.Emitter,
+  dst : @x86_64.Xmm,
+  lhs : @x86_64.Xmm,
+  rhs : @x86_64.Xmm,
+) -> Unit {
+  if dst == lhs {
+    e.addsd(dst, rhs)
+  } else if dst == rhs {
+    e.addsd(dst, lhs)
+  } else {
+    e.movsd_rr(dst, lhs)
+    e.addsd(dst, rhs)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn x64_emit_fmul(
+  e : @x86_64.Emitter,
+  dst : @x86_64.Xmm,
+  lhs : @x86_64.Xmm,
+  rhs : @x86_64.Xmm,
+) -> Unit {
+  if dst == lhs {
+    e.mulsd(dst, rhs)
+  } else if dst == rhs {
+    e.mulsd(dst, lhs)
+  } else {
+    e.movsd_rr(dst, lhs)
+    e.mulsd(dst, rhs)
+  }
+}
+
+///|
+/// ISA- and width-polymorphic `ADD` over `AsmBuf[I, IsaEmitter[I]]`.
+/// Statically enforces both ISA match and valid ALU width via `AluWidthBits[I, W]`.
+#graft.monomorph
+pub fn[I, W] buf_add_w(
+  buf : AsmBuf[I, IsaEmitter[I]],
+  dst : Reg[I, W],
+  lhs : Reg[I, W],
+  rhs : Reg[I, W],
+) -> Unit raise @asm.AsmError {
+  #inline match I {
+    A64 =>
+      #inline match AluWidthBits[A64, W] {
+        64 => buf.emitter.add(a64_raw(dst), a64_raw(lhs), a64_raw(rhs))
+        32 => buf.emitter.add_w(a64_raw(dst), a64_raw(lhs), a64_raw(rhs))
+        _ =>
+          @graft.compile_error!(
+            "asm/dsl::buf_add_w: AArch64 requires W32 or W64",
+          )
+      }
+    X64 =>
+      #inline match AluWidthBits[X64, W] {
+        64 =>
+          x64_emit_add64(buf.emitter, x64_raw(dst), x64_raw(lhs), x64_raw(rhs))
+        32 =>
+          x64_emit_add32(buf.emitter, x64_raw(dst), x64_raw(lhs), x64_raw(rhs))
+        _ =>
+          @graft.compile_error!(
+            "asm/dsl::buf_add_w: x86-64 buf_add_w requires W32 or W64",
+          )
+      }
+    _ => @graft.compile_error!("asm/dsl::buf_add_w: expected A64 or X64")
+  }
+}
+
+///|
+/// Register-class-checked floating-point `FADD`/`ADDSD` over `AsmBuf[I, IsaEmitter[I]]`.
+/// Statically rejects `GprClass` registers at compile time via `#inline match C`.
+#graft.monomorph
+pub fn[I, C] buf_fadd(
+  buf : AsmBuf[I, IsaEmitter[I]],
+  dst : ClassReg[I, C, W64],
+  lhs : ClassReg[I, C, W64],
+  rhs : ClassReg[I, C, W64],
+) -> Unit {
+  #inline match C {
+    FpClass =>
+      #inline match I {
+        A64 =>
+          buf.emitter.fadd(a64_fp_raw(dst), a64_fp_raw(lhs), a64_fp_raw(rhs))
+        X64 =>
+          x64_emit_fadd(
+            buf.emitter,
+            x64_fp_raw(dst),
+            x64_fp_raw(lhs),
+            x64_fp_raw(rhs),
+          )
+        _ => @graft.compile_error!("asm/dsl::buf_fadd: expected A64 or X64")
+      }
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::buf_fadd: floating-point instruction requires Fp register class",
+      )
+  }
+}
+
+///|
+/// Register-class-checked floating-point `FMUL`/`MULSD` over `AsmBuf[I, IsaEmitter[I]]`.
+#graft.monomorph
+pub fn[I, C] buf_fmul(
+  buf : AsmBuf[I, IsaEmitter[I]],
+  dst : ClassReg[I, C, W64],
+  lhs : ClassReg[I, C, W64],
+  rhs : ClassReg[I, C, W64],
+) -> Unit {
+  #inline match C {
+    FpClass =>
+      #inline match I {
+        A64 =>
+          buf.emitter.fmul(a64_fp_raw(dst), a64_fp_raw(lhs), a64_fp_raw(rhs))
+        X64 =>
+          x64_emit_fmul(
+            buf.emitter,
+            x64_fp_raw(dst),
+            x64_fp_raw(lhs),
+            x64_fp_raw(rhs),
+          )
+        _ => @graft.compile_error!("asm/dsl::buf_fmul: expected A64 or X64")
+      }
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::buf_fmul: floating-point instruction requires Fp register class",
+      )
+  }
+}
+
+///|
+/// Register-class-checked floating-point `FSQRT`/`SQRTSD` over `AsmBuf[I, IsaEmitter[I]]`.
+#graft.monomorph
+pub fn[I, C] buf_fsqrt(
+  buf : AsmBuf[I, IsaEmitter[I]],
+  dst : ClassReg[I, C, W64],
+  src : ClassReg[I, C, W64],
+) -> Unit {
+  #inline match C {
+    FpClass =>
+      #inline match I {
+        A64 => buf.emitter.fsqrt(a64_fp_raw(dst), a64_fp_raw(src))
+        X64 => buf.emitter.sqrtsd(x64_fp_raw(dst), x64_fp_raw(src))
+        _ => @graft.compile_error!("asm/dsl::buf_fsqrt: expected A64 or X64")
+      }
+    _ =>
+      @graft.compile_error!(
+        "asm/dsl::buf_fsqrt: floating-point instruction requires Fp register class",
+      )
+  }
+}
+
+///|
+/// Ambient `A64Buf` typed FP & integer fluent emitters (`using (buf : A64Buf)`).
+pub fn a64_buf_fadd(
+  dst : ClassReg[A64, FpClass, W64],
+  lhs : ClassReg[A64, FpClass, W64],
+  rhs : ClassReg[A64, FpClass, W64],
+) using (buf : A64Buf) -> Unit {
+  buf_fadd[A64, FpClass](buf, dst, lhs, rhs)
+}
+
+///|
+pub fn a64_buf_fmul(
+  dst : ClassReg[A64, FpClass, W64],
+  lhs : ClassReg[A64, FpClass, W64],
+  rhs : ClassReg[A64, FpClass, W64],
+) using (buf : A64Buf) -> Unit {
+  buf_fmul[A64, FpClass](buf, dst, lhs, rhs)
+}
+
+///|
+pub fn a64_buf_fsqrt(
+  dst : ClassReg[A64, FpClass, W64],
+  src : ClassReg[A64, FpClass, W64],
+) using (buf : A64Buf) -> Unit {
+  buf_fsqrt[A64, FpClass](buf, dst, src)
+}
+
+///|
+pub fn a64_buf_ret() using (buf : A64Buf) -> Unit raise @asm.AsmError {
+  buf.emitter.ret()
+}
+
+///|
+pub fn a64_buf_finish() using (buf : A64Buf) -> Bytes raise @asm.AsmError {
+  buf.emitter.finish()
+}
+
+///|
+/// Ambient `X64Buf` typed FP & integer fluent emitters (`using (buf : X64Buf)`).
+pub fn x64_buf_fadd(
+  dst : ClassReg[X64, FpClass, W64],
+  lhs : ClassReg[X64, FpClass, W64],
+  rhs : ClassReg[X64, FpClass, W64],
+) using (buf : X64Buf) -> Unit {
+  buf_fadd[X64, FpClass](buf, dst, lhs, rhs)
+}
+
+///|
+pub fn x64_buf_fmul(
+  dst : ClassReg[X64, FpClass, W64],
+  lhs : ClassReg[X64, FpClass, W64],
+  rhs : ClassReg[X64, FpClass, W64],
+) using (buf : X64Buf) -> Unit {
+  buf_fmul[X64, FpClass](buf, dst, lhs, rhs)
+}
+
+///|
+pub fn x64_buf_fsqrt(
+  dst : ClassReg[X64, FpClass, W64],
+  src : ClassReg[X64, FpClass, W64],
+) using (buf : X64Buf) -> Unit {
+  buf_fsqrt[X64, FpClass](buf, dst, src)
+}
+
+///|
+/// Ambient 8-bit x86-64 zero-extending move (`MOVZX r64, r8`) proving `W8` register safety.
+pub fn x64_buf_movzx8(dst : Reg[X64, W64], src : Reg[X64, W8]) using (
+  buf : X64Buf,
+) -> Unit {
+  buf.emitter.movzx_rr8(x64_raw(dst), x64_raw(src))
+}
+
+///|
+pub fn x64_buf_ret() using (buf : X64Buf) -> Unit {
+  buf.emitter.ret()
+}
+
+///|
+pub fn x64_buf_finish() using (buf : X64Buf) -> Bytes raise @asm.AsmError {
+  buf.emitter.finish()
+}
+
+///|
+/// Ambient AArch64 linear assembly DSL threaded via `using (e : @aarch64.Emitter)`
+/// plus `#graft.monomorph` width-polymorphic emitters.
+
+///|
+pub fn a64_label() using (e : @aarch64.Emitter) -> @asm.Label {
+  e.new_label()
+}
+
+///|
+pub fn a64_bind(label : @asm.Label) using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.bind(label)
+}
+
+///|
+pub fn a64_pos() using (e : @aarch64.Emitter) -> Int32 {
+  e.pos()
+}
+
+///|
+pub fn a64_finish() using (e : @aarch64.Emitter) -> Bytes raise @asm.AsmError {
+  e.finish()
+}
+
+///|
+/// Compile-time 16-byte stack-alignment-checked `SUB SP, SP, #N`.
+#graft.monomorph
+pub fn[const N : Int] a64_sub_sp_const(
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  #inline match N > 0 && N <= 4095 && N % 16 == 0 {
+    true => e.sub_imm(@aarch64.sp, @aarch64.sp, @tuple.const_int[N]())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::a64_sub_sp_const: frame size must be 16-byte aligned in 1..=4095",
+      )
+  }
+}
+
+///|
+/// Compile-time 16-byte stack-alignment-checked `ADD SP, SP, #N`.
+#graft.monomorph
+pub fn[const N : Int] a64_add_sp_const(
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  #inline match N > 0 && N <= 4095 && N % 16 == 0 {
+    true => e.add_imm(@aarch64.sp, @aarch64.sp, @tuple.const_int[N]())
+    false =>
+      @graft.compile_error!(
+        "asm/dsl::a64_add_sp_const: frame size must be 16-byte aligned in 1..=4095",
+      )
+  }
+}
+
+///|
+/// Allocates a 16-byte-aligned AArch64 stack frame via `using (e : @aarch64.Emitter)`.
+pub fn a64_alloc_frame16() using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  a64_sub_sp_const[16](e)
+}
+
+///|
+/// Releases a 16-byte-aligned AArch64 stack frame via `using (e : @aarch64.Emitter)`.
+pub fn a64_free_frame16() using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  a64_add_sp_const[16](e)
+}
+
+///|
+/// Allocates a 32-byte-aligned AArch64 stack frame via `using (e : @aarch64.Emitter)`.
+pub fn a64_alloc_frame32() using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  a64_sub_sp_const[32](e)
+}
+
+///|
+/// Releases a 32-byte-aligned AArch64 stack frame via `using (e : @aarch64.Emitter)`.
+pub fn a64_free_frame32() using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  a64_add_sp_const[32](e)
+}
+
+///|
+/// Ambient 64-bit AArch64 `ADD xd, xn, xm` (statically rejects `W32` registers).
+pub fn a64_add64(
+  dst : Reg[A64, W64],
+  lhs : Reg[A64, W64],
+  rhs : Reg[A64, W64],
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  a64_add_w[W64](e, dst, lhs, rhs)
+}
+
+///|
+/// Ambient 32-bit AArch64 `ADD wd, wn, wm` (statically rejects `W64` registers).
+pub fn a64_add32(
+  dst : Reg[A64, W32],
+  lhs : Reg[A64, W32],
+  rhs : Reg[A64, W32],
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  a64_add_w[W32](e, dst, lhs, rhs)
+}
+
+///|
+/// Ambient 64-bit AArch64 `SUB xd, xn, xm`.
+pub fn a64_sub64(
+  dst : Reg[A64, W64],
+  lhs : Reg[A64, W64],
+  rhs : Reg[A64, W64],
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  a64_sub_w[W64](e, dst, lhs, rhs)
+}
+
+///|
+/// Ambient 32-bit AArch64 `SUB wd, wn, wm`.
+pub fn a64_sub32(
+  dst : Reg[A64, W32],
+  lhs : Reg[A64, W32],
+  rhs : Reg[A64, W32],
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  a64_sub_w[W32](e, dst, lhs, rhs)
+}
+
+///|
+/// Ambient 64-bit AArch64 `MOV xd, xm`.
+pub fn a64_mov64(dst : Reg[A64, W64], src : Reg[A64, W64]) using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.mov(a64_raw(dst), a64_raw(src))
+}
+
+///|
+/// Ambient 32-bit AArch64 `MOV wd, wm`.
+pub fn a64_mov32(dst : Reg[A64, W32], src : Reg[A64, W32]) using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.mov_w(a64_raw(dst), a64_raw(src))
+}
+
+///|
+/// Ambient 64-bit AArch64 `CMP xn, xm`.
+pub fn a64_cmp64(lhs : Reg[A64, W64], rhs : Reg[A64, W64]) using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.cmp(a64_raw(lhs), a64_raw(rhs))
+}
+
+///|
+/// Ambient 32-bit AArch64 `CMP wn, wm`.
+pub fn a64_cmp32(lhs : Reg[A64, W32], rhs : Reg[A64, W32]) using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.cmp_w(a64_raw(lhs), a64_raw(rhs))
+}
+
+///|
+/// Ambient 64-bit AArch64 `LSL xd, xn, #shift`.
+pub fn a64_lsl64(
+  dst : Reg[A64, W64],
+  src : Reg[A64, W64],
+  shift : Int32,
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  a64_lsl_w[W64](e, dst, src, shift)
+}
+
+///|
+/// Ambient 32-bit AArch64 `LSL wd, wn, #shift`.
+pub fn a64_lsl32(
+  dst : Reg[A64, W32],
+  src : Reg[A64, W32],
+  shift : Int32,
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  a64_lsl_w[W32](e, dst, src, shift)
+}
+
+///|
+/// Width-polymorphic AArch64 `ADD` lowered via `#graft.monomorph`
+/// + `#inline match W` (`W64` -> `add`, `W32` -> `add_w`).
+#graft.monomorph
+pub fn[W] a64_add_w(
+  e : @aarch64.Emitter,
+  dst : Reg[A64, W],
+  lhs : Reg[A64, W],
+  rhs : Reg[A64, W],
+) -> Unit raise @asm.AsmError {
+  #inline match WidthBits[W] {
+    64 => e.add(a64_raw(dst), a64_raw(lhs), a64_raw(rhs))
+    32 => e.add_w(a64_raw(dst), a64_raw(lhs), a64_raw(rhs))
+    _ => @graft.compile_error!("asm/dsl::a64_add_w: expected W32 or W64")
+  }
+}
+
+///|
+/// Width-polymorphic AArch64 `SUB` (`W64` -> `sub`, `W32` -> `sub_w`).
+#graft.monomorph
+pub fn[W] a64_sub_w(
+  e : @aarch64.Emitter,
+  dst : Reg[A64, W],
+  lhs : Reg[A64, W],
+  rhs : Reg[A64, W],
+) -> Unit raise @asm.AsmError {
+  #inline match WidthBits[W] {
+    64 => e.sub(a64_raw(dst), a64_raw(lhs), a64_raw(rhs))
+    32 => e.sub_w(a64_raw(dst), a64_raw(lhs), a64_raw(rhs))
+    _ => @graft.compile_error!("asm/dsl::a64_sub_w: expected W32 or W64")
+  }
+}
+
+///|
+/// Width-polymorphic AArch64 `LSL` immediate (`W64` -> `lsl_imm`, `W32` -> `lsl_w_imm`).
+#graft.monomorph
+pub fn[W] a64_lsl_w(
+  e : @aarch64.Emitter,
+  dst : Reg[A64, W],
+  src : Reg[A64, W],
+  shift : Int32,
+) -> Unit raise @asm.AsmError {
+  #inline match WidthBits[W] {
+    64 => e.lsl_imm(a64_raw(dst), a64_raw(src), shift)
+    32 => e.lsl_w_imm(a64_raw(dst), a64_raw(src), shift)
+    _ => @graft.compile_error!("asm/dsl::a64_lsl_w: expected W32 or W64")
+  }
+}
+
+///|
+pub fn a64_add_imm(
+  dst : Reg[A64, W64],
+  src : Reg[A64, W64],
+  imm12 : Int32,
+) using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  e.add_imm(a64_raw(dst), a64_raw(src), imm12)
+}
+
+///|
+pub fn a64_mov_imm64(dst : Reg[A64, W64], val : Int64) using (
+  e : @aarch64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.mov_imm64(a64_raw(dst), val)
+}
+
+///|
+pub fn a64_b(label : @asm.Label) using (e : @aarch64.Emitter) -> Unit {
+  e.b(label)
+}
+
+///|
+pub fn a64_b_cond(cond : @aarch64.Cond, label : @asm.Label) using (
+  e : @aarch64.Emitter,
+) -> Unit {
+  e.b_cond(cond, label)
+}
+
+///|
+pub fn a64_ret() using (e : @aarch64.Emitter) -> Unit raise @asm.AsmError {
+  e.ret()
+}
+
+///|
+pub fn a64_nop() using (e : @aarch64.Emitter) -> Unit {
+  e.nop()
+}
+
+// Ambient x86-64 Linear Assembly DSL (`using (e : @x86_64.Emitter)`)
+
+///|
+pub fn x64_label() using (e : @x86_64.Emitter) -> @asm.Label {
+  e.new_label()
+}
+
+///|
+pub fn x64_bind(label : @asm.Label) using (
+  e : @x86_64.Emitter,
+) -> Unit raise @asm.AsmError {
+  e.bind(label)
+}
+
+///|
+pub fn x64_finish() using (e : @x86_64.Emitter) -> Bytes raise @asm.AsmError {
+  e.finish()
+}
+
+///|
+pub fn x64_mov64(dst : Reg[X64, W64], src : Reg[X64, W64]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.mov_rr(x64_raw(dst), x64_raw(src))
+}
+
+///|
+pub fn x64_mov32(dst : Reg[X64, W32], src : Reg[X64, W32]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.mov32_rr(x64_raw(dst), x64_raw(src))
+}
+
+///|
+pub fn x64_add64(dst : Reg[X64, W64], src : Reg[X64, W64]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  x64_add_w[W64](e, dst, src)
+}
+
+///|
+pub fn x64_add32(dst : Reg[X64, W32], src : Reg[X64, W32]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  x64_add_w[W32](e, dst, src)
+}
+
+///|
+pub fn x64_sub64(dst : Reg[X64, W64], src : Reg[X64, W64]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.sub_rr(x64_raw(dst), x64_raw(src))
+}
+
+///|
+pub fn x64_sub32(dst : Reg[X64, W32], src : Reg[X64, W32]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.sub32_rr(x64_raw(dst), x64_raw(src))
+}
+
+///|
+pub fn x64_cmp64(lhs : Reg[X64, W64], rhs : Reg[X64, W64]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.cmp_rr(x64_raw(lhs), x64_raw(rhs))
+}
+
+///|
+pub fn x64_cmp32(lhs : Reg[X64, W32], rhs : Reg[X64, W32]) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.cmp32_rr(x64_raw(lhs), x64_raw(rhs))
+}
+
+///|
+pub fn x64_shl64(dst : Reg[X64, W64], shift : Byte) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.shl_ri(x64_raw(dst), shift)
+}
+
+///|
+pub fn x64_shl32(dst : Reg[X64, W32], shift : Byte) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.shl32_ri(x64_raw(dst), shift)
+}
+
+///|
+/// Width-polymorphic x86-64 `ADD` lowered via `#graft.monomorph`
+/// + `#inline match W` (`W64` -> `add_rr`, `W32` -> `add32_rr`).
+#graft.monomorph
+pub fn[W] x64_add_w(
+  e : @x86_64.Emitter,
+  dst : Reg[X64, W],
+  src : Reg[X64, W],
+) -> Unit {
+  #inline match WidthBits[W] {
+    64 => e.add_rr(x64_raw(dst), x64_raw(src))
+    32 => e.add32_rr(x64_raw(dst), x64_raw(src))
+    _ => @graft.compile_error!("asm/dsl::x64_add_w: expected W32 or W64")
+  }
+}
+
+///|
+pub fn x64_mov_imm64(dst : Reg[X64, W64], imm : Int64) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.mov_ri64(x64_raw(dst), imm)
+}
+
+///|
+pub fn x64_add_imm(dst : Reg[X64, W64], imm : Int32) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.add_ri(x64_raw(dst), imm)
+}
+
+///|
+pub fn x64_load_sib8(
+  dst : Reg[X64, W64],
+  base : Reg[X64, W64],
+  index : SibIndex,
+  scale : SibScale[Scale8],
+  disp : Int32,
+) using (e : @x86_64.Emitter) -> Unit raise @asm.AsmError {
+  e.mov_rm(x64_raw(dst), sib_mem8(base, index, scale, disp~))
+}
+
+///|
+pub fn x64_jmp(label : @asm.Label) using (e : @x86_64.Emitter) -> Unit {
+  e.jmp(label)
+}
+
+///|
+pub fn x64_jcc(cond : @x86_64.Cond, label : @asm.Label) using (
+  e : @x86_64.Emitter,
+) -> Unit {
+  e.jcc(cond, label)
+}
+
+///|
+pub fn x64_ret() using (e : @x86_64.Emitter) -> Unit {
+  e.ret()
+}
+
+///|
+pub fn x64_nop() using (e : @x86_64.Emitter) -> Unit {
+  e.nop()
+}

@@ -1,0 +1,306 @@
+///|
+/// Typed AArch64 GAS `.S` text emitter sharing `Gpr`, `Fpr`, `VReg`, `Cond`,
+/// `Shift`, `Addr`, and `Width` with the binary `Emitter`.
+struct TextEmitter {
+  sb : StringBuilder
+}
+
+///|
+pub fn TextEmitter::new() -> TextEmitter {
+  { sb: StringBuilder(), }
+}
+
+///|
+pub fn TextEmitter::finish(self : TextEmitter) -> String {
+  self.sb.to_string()
+}
+
+///|
+fn TextEmitter::line(self : TextEmitter, s : String) -> Unit {
+  self.sb.write_string("    ")
+  self.sb.write_string(s)
+  self.sb.write_char('\n')
+}
+
+///|
+fn fmt_reg(r : Gpr, w : Width) -> String {
+  match w {
+    W64 => r.name()
+    W32 => r.wname()
+  }
+}
+
+///|
+fn fmt_addr(addr : Addr) -> String {
+  match addr {
+    Base(rn) => @fmt.format!("[{}]", rn.name())
+    BaseOff(rn, 0) => @fmt.format!("[{}]", rn.name())
+    BaseOff(rn, off) => @fmt.format!("[{}, #{}]", rn.name(), off)
+    PreIdx(rn, off) => @fmt.format!("[{}, #{}]!", rn.name(), off)
+    PostIdx(rn, off) => @fmt.format!("[{}], #{}", rn.name(), off)
+    RegOff(rn, rm, 0) => @fmt.format!("[{}, {}]", rn.name(), rm.name())
+    RegOff(rn, rm, sh) =>
+      @fmt.format!("[{}, {}, lsl #{}]", rn.name(), rm.name(), sh)
+  }
+}
+
+///|
+pub fn TextEmitter::raw(self : TextEmitter, text : String) -> Unit {
+  self.sb.write_string(text)
+  self.sb.write_char('\n')
+}
+
+///|
+pub fn TextEmitter::comment(self : TextEmitter, msg : String) -> Unit {
+  self.sb.write_string("// ")
+  self.sb.write_string(msg)
+  self.sb.write_char('\n')
+}
+
+///|
+pub fn TextEmitter::text_section(self : TextEmitter) -> Unit {
+  self.raw(".text")
+}
+
+///|
+pub fn TextEmitter::rodata_section(self : TextEmitter) -> Unit {
+  self.raw(".section .rodata")
+}
+
+///|
+pub fn TextEmitter::align(self : TextEmitter, pow2 : Int32) -> Unit {
+  self.raw(@fmt.format!(".align {}", pow2))
+}
+
+///|
+pub fn TextEmitter::globl_fn(self : TextEmitter, name : String) -> Unit {
+  self.raw(@fmt.format!(".globl {}", name))
+  self.raw(@fmt.format!(".type {}, @function", name))
+  self.raw(@fmt.format!("{}:", name))
+}
+
+///|
+pub fn TextEmitter::label(self : TextEmitter, name : String) -> Unit {
+  self.raw(@fmt.format!("{}:", name))
+}
+
+///|
+pub fn TextEmitter::macro_begin(self : TextEmitter, name : String) -> Unit {
+  self.raw(@fmt.format!(".macro {}", name))
+}
+
+///|
+pub fn TextEmitter::macro_end(self : TextEmitter) -> Unit {
+  self.raw(".endm")
+}
+
+///|
+pub fn TextEmitter::rel32_table(
+  self : TextEmitter,
+  base_label : String,
+  targets : Array[String],
+  pad_to~ : Int32 = 0,
+  pad_label~ : String = "",
+) -> Unit {
+  self.label(base_label)
+  for t in targets {
+    self.line(@fmt.format!(".word {} - {}", t, base_label))
+  }
+  let rem = pad_to - targets.length()
+  if rem > 0 && pad_label.length() > 0 {
+    self.line(@fmt.format!(".rept {}", rem))
+    self.line(@fmt.format!(".word {} - {}", pad_label, base_label))
+    self.line(".endr")
+  }
+}
+
+///|
+// Declarative AArch64 GAS text formatting methods generated at compile time.
+const A64TextTable = @isa_gen.a64_text_table! {
+  gpr3: adds, adds;
+  gpr3: subs, subs;
+  gpr3: orr, orr ;
+  gpr3: eor, eor ;
+  gpr2_imm: add_imm, add ;
+  gpr2_imm: sub_imm, sub ;
+  gpr2_bf: ubfx, ubfx;
+  gpr2_bf: sbfx, sbfx;
+  gpr_lbl: cbz, cbz ;
+  gpr_lbl: cbnz, cbnz;
+  pair_addr: stp, stp ;
+  pair_addr: ldp, ldp ;
+  fpr3: fadd, fadd;
+  fpr3: fsub, fsub;
+  fpr3: fmul, fmul;
+  fpr3: fdiv, fdiv;
+}
+
+///|
+pub fn TextEmitter::adrp(self : TextEmitter, rd : Gpr, sym : String) -> Unit {
+  self.line(@fmt.format!("adrp {}, {}", rd.name(), sym))
+}
+
+///|
+pub fn TextEmitter::add_lo12(
+  self : TextEmitter,
+  rd : Gpr,
+  rn : Gpr,
+  sym : String,
+) -> Unit {
+  self.line(@fmt.format!("add  {}, {}, :lo12:{}", rd.name(), rn.name(), sym))
+}
+
+///|
+pub fn TextEmitter::bl_sym(self : TextEmitter, sym : String) -> Unit {
+  self.line(@fmt.format!("bl   {}", sym))
+}
+
+///|
+pub fn TextEmitter::b(self : TextEmitter, label : String) -> Unit {
+  self.line(@fmt.format!("b    {}", label))
+}
+
+///|
+pub fn TextEmitter::b_cond(
+  self : TextEmitter,
+  cond : Cond,
+  label : String,
+) -> Unit {
+  self.line(@fmt.format!("b.{} {}", cond.name(), label))
+}
+
+///|
+pub fn TextEmitter::br(self : TextEmitter, rn : Gpr) -> Unit {
+  self.line(@fmt.format!("br   {}", rn.name()))
+}
+
+///|
+pub fn TextEmitter::ret(self : TextEmitter) -> Unit {
+  self.line("ret")
+}
+
+///|
+pub fn TextEmitter::mov(self : TextEmitter, rd : Gpr, rm : Gpr) -> Unit {
+  self.line(@fmt.format!("mov  {}, {}", rd.name(), rm.name()))
+}
+
+///|
+pub fn TextEmitter::movz(
+  self : TextEmitter,
+  rd : Gpr,
+  imm : UInt32,
+  lsl~ : Int32 = 0,
+) -> Unit {
+  if lsl == 0 {
+    self.line(@fmt.format!("movz {}, #{}", rd.name(), imm))
+  } else {
+    self.line(@fmt.format!("movz {}, #{}, lsl #{}", rd.name(), imm, lsl))
+  }
+}
+
+///|
+pub fn TextEmitter::movk(
+  self : TextEmitter,
+  rd : Gpr,
+  imm : UInt32,
+  lsl~ : Int32 = 0,
+) -> Unit {
+  if lsl == 0 {
+    self.line(@fmt.format!("movk {}, #{}", rd.name(), imm))
+  } else {
+    self.line(@fmt.format!("movk {}, #{}, lsl #{}", rd.name(), imm, lsl))
+  }
+}
+
+///|
+pub fn TextEmitter::add(
+  self : TextEmitter,
+  rd : Gpr,
+  rn : Gpr,
+  rm : Gpr,
+  shift~ : Shift = .Lsl,
+  amt~ : Int32 = 0,
+) -> Unit {
+  if amt == 0 {
+    self.line(@fmt.format!("add  {}, {}, {}", rd.name(), rn.name(), rm.name()))
+  } else {
+    self.line(
+      @fmt.format!(
+        "add  {}, {}, {}, {} #{}",
+        rd.name(),
+        rn.name(),
+        rm.name(),
+        shift.name(),
+        amt,
+      ),
+    )
+  }
+}
+
+///|
+pub fn TextEmitter::cmp(self : TextEmitter, rn : Gpr, rm : Gpr) -> Unit {
+  self.line(@fmt.format!("cmp  {}, {}", rn.name(), rm.name()))
+}
+
+///|
+pub fn TextEmitter::cset(self : TextEmitter, rd : Gpr, cond : Cond) -> Unit {
+  self.line(@fmt.format!("cset {}, {}", rd.name(), cond.name()))
+}
+
+///|
+pub fn TextEmitter::and_imm(
+  self : TextEmitter,
+  rd : Gpr,
+  rn : Gpr,
+  imm : UInt64,
+) -> Unit {
+  self.line(@fmt.format!("and  {}, {}, #{}", rd.name(), rn.name(), imm))
+}
+
+///|
+pub fn TextEmitter::ldr(
+  self : TextEmitter,
+  width : Width,
+  rt : Gpr,
+  addr : Addr,
+) -> Unit {
+  self.line(@fmt.format!("ldr  {}, {}", fmt_reg(rt, width), fmt_addr(addr)))
+}
+
+///|
+pub fn TextEmitter::ldrsw(self : TextEmitter, rt : Gpr, addr : Addr) -> Unit {
+  self.line(@fmt.format!("ldrsw {}, {}", rt.name(), fmt_addr(addr)))
+}
+
+///|
+pub fn TextEmitter::str(
+  self : TextEmitter,
+  width : Width,
+  rt : Gpr,
+  addr : Addr,
+) -> Unit {
+  self.line(@fmt.format!("str  {}, {}", fmt_reg(rt, width), fmt_addr(addr)))
+}
+
+///|
+pub fn TextEmitter::fmov_x_to_d(
+  self : TextEmitter,
+  vd : Fpr,
+  rn : Gpr,
+) -> Unit {
+  self.line(@fmt.format!("fmov {}, {}", vd.name(), rn.name()))
+}
+
+///|
+pub fn TextEmitter::fmov_d_to_x(
+  self : TextEmitter,
+  rd : Gpr,
+  vn : Fpr,
+) -> Unit {
+  self.line(@fmt.format!("fmov {}, {}", rd.name(), vn.name()))
+}
+
+///|
+pub fn TextEmitter::fcmp(self : TextEmitter, vn : Fpr, vm : Fpr) -> Unit {
+  self.line(@fmt.format!("fcmp {}, {}", vn.name(), vm.name()))
+}

@@ -1,0 +1,5 @@
+macro = true
+uses {
+  "graft-contrib/asm/bounds",
+  "graft-lang/std/elab",
+}

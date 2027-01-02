@@ -1,0 +1,239 @@
+///|
+const ASM_PKG : String = "graft-contrib/asm"
+
+///|
+fn fail_isa(msg : String, span : @elab.Span, note? : String) -> @elab.ElabFail {
+  let diag = match note {
+    Some(n) => @elab.Diag::error(msg, span~).with_note(n)
+    None => @elab.Diag::error(msg, span~)
+  }
+  @elab.ElabFail::Failed(diag)
+}
+
+///|
+fn require_const_body(site : @elab.DeclSite, macro_name : String) -> (
+  String,
+  @elab.Span,
+) raise @elab.ElabFail {
+  match site {
+    ConstExpr(raw_body~, span~, ..) => (raw_body, span)
+    Attr(span~, ..) | ConstTag(span~, ..) | ItemMacro(span~, ..) =>
+      raise fail_isa(
+        "@isa_gen.\{macro_name}! must be used on a `const` declaration",
+        span,
+      )
+  }
+}
+
+///|
+fn split_csv(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in raw.split(",") {
+    let t = part.to_owned().trim().to_owned()
+    if !t.is_empty() {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
+fn parse_pos_int(raw : String) -> Int? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let mut acc = 0
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10 + (cu - 0x30)
+  }
+  if acc <= 0 { None } else { Some(acc) }
+}
+
+///|
+/// Splits semicolon-terminated declarative table entries, stripping `//` comments
+/// and blank lines.
+fn parse_entries(raw : String) -> Array[String] {
+  let cleaned = StringBuilder()
+  for line_view in raw.split("\n") {
+    let line = line_view.to_owned()
+    match line.find("//") {
+      Some(idx) =>
+        cleaned.write_string(line.clamped_view(start=0, end=idx).to_owned())
+      None => cleaned.write_string(line)
+    }
+    cleaned.write_char('\n')
+  }
+  let out : Array[String] = []
+  for part in cleaned.to_string().split(";") {
+    let entry = part.to_owned().trim().to_owned()
+    if !entry.is_empty() {
+      out.push(entry)
+    }
+  }
+  out
+}
+
+///|
+/// Parses a non-negative integer literal in decimal or `0x`/`0X` hex (ignoring `_`).
+fn parse_u32_lit(raw : String) -> UInt32? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  if s.has_prefix("0x") || s.has_prefix("0X") {
+    let mut acc : UInt32 = 0U
+    let mut digits : Int32 = 0
+    for i in 2..<s.length() {
+      let cu = s.code_unit_at(i).to_int()
+      if cu == 0x5F {
+        continue
+      }
+      let d : UInt32 = if cu >= 0x30 && cu <= 0x39 {
+        (cu - 0x30).reinterpret_as_uint()
+      } else if cu >= 0x61 && cu <= 0x66 {
+        (cu - 0x61 + 10).reinterpret_as_uint()
+      } else if cu >= 0x41 && cu <= 0x46 {
+        (cu - 0x41 + 10).reinterpret_as_uint()
+      } else {
+        return None
+      }
+      if digits >= 8 {
+        return None
+      }
+      acc = (acc << 4) | d
+      digits += 1
+    }
+    if digits == 0 { None } else { Some(acc) }
+  } else {
+    let mut acc : UInt64 = 0UL
+    let mut digits : Int32 = 0
+    for i in 0..<s.length() {
+      let cu = s.code_unit_at(i).to_int()
+      if cu == 0x5F {
+        continue
+      }
+      if cu < 0x30 || cu > 0x39 {
+        return None
+      }
+      acc = acc * 10UL + (cu - 0x30).to_uint64()
+      if acc > 0xFFFF_FFFFUL {
+        return None
+      }
+      digits += 1
+    }
+    if digits == 0 { None } else { Some(acc.to_uint()) }
+  }
+}
+
+///|
+/// Formats a `UInt32` as canonical `0xXXXX_XXXXU` for diagnostic messages.
+fn fmt_u32_hex(v : UInt32) -> String {
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder()
+  sb.write_string("0x")
+  for i = 28; i >= 0; i = i - 4 {
+    if i == 12 {
+      sb.write_char('_')
+    }
+    let nib = ((v >> i) & 0xFU).reinterpret_as_int()
+    sb.write_char(digits.code_unit_at(nib).to_int().unsafe_to_char())
+  }
+  sb.write_char('U')
+  sb.to_string()
+}
+
+///|
+/// Formats a `UInt32` byte `0x00..=0xFF` as `0xXX` for diagnostic messages.
+fn fmt_byte_hex(v : UInt32) -> String {
+  let digits = "0123456789ABCDEF"
+  let hi = ((v >> 4) & 0xFU).reinterpret_as_int()
+  let lo = (v & 0xFU).reinterpret_as_int()
+  let sb = StringBuilder()
+  sb.write_string("0x")
+  sb.write_char(digits.code_unit_at(hi).to_int().unsafe_to_char())
+  sb.write_char(digits.code_unit_at(lo).to_int().unsafe_to_char())
+  sb.to_string()
+}
+
+///|
+/// Splits `head : tail` at the first `:`, returning a named tuple.
+fn split_colon(entry : String) -> #(head : String, tail : String)? {
+  match entry.find(":") {
+    Some(idx) => {
+      let head = entry.clamped_view(
+        start=0,
+        end=idx,
+      ).to_owned().trim().to_owned()
+      let tail = entry.clamped_view(
+        start=idx + 1,
+        end=entry.length(),
+      ).to_owned().trim().to_owned()
+      Some(#(head~, tail~))
+    }
+    None => None
+  }
+}
+
+///|
+/// Parses a `+`-delimited flag list strictly against `allowed`, raising
+/// `@elab.ElabFail` on any unknown or empty flag token.
+fn parse_flag_set(
+  raw : String,
+  allowed : Array[String],
+  allow_none : Bool,
+  ctx : String,
+  span : @elab.Span,
+) -> Map[String, Bool] raise @elab.ElabFail {
+  let out : Map[String, Bool] = Map([])
+  let trimmed = raw.trim().to_owned()
+  if trimmed.is_empty() || (allow_none && trimmed == "none") {
+    if allow_none {
+      return out
+    }
+    raise fail_isa("\{ctx} requires at least one flag", span)
+  }
+  for part in trimmed.split("+") {
+    let tok = part.to_owned().trim().to_owned()
+    if tok.is_empty() {
+      raise fail_isa("\{ctx} contains empty flag in '\{raw}'", span)
+    }
+    let mut valid = false
+    for a in allowed {
+      if a == tok {
+        valid = true
+        break
+      }
+    }
+    if !valid {
+      raise fail_isa(
+        "\{ctx} unknown flag '\{tok}' (expected one of: \{allowed.join(", ")})",
+        span,
+      )
+    }
+    out[tok] = true
+  }
+  out
+}
+
+///|
+/// Validates that a fixed 32-bit `opcode` has zero bit overlap with variable
+/// `operand_mask`. Returns `Some(overlap)` when bits collide.
+fn check_mask_disjoint(opcode : UInt32, operand_mask : UInt32) -> UInt32? {
+  let overlap = opcode & operand_mask
+  if overlap != 0U { Some(overlap) } else { None }
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn asm_id(name : String) -> @elab.Ident {
+  @elab.Ident::pkg(ASM_PKG, name)
+}

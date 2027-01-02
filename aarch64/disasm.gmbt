@@ -1,0 +1,578 @@
+///|
+fn wname(code : UInt32) -> String {
+  if code == 31U { "wzr" } else { @fmt.format!("w{}", code) }
+}
+
+///|
+fn xname(code : UInt32) -> String {
+  if code == 31U { "xzr" } else { @fmt.format!("x{}", code) }
+}
+
+///|
+fn spname(code : UInt32) -> String {
+  if code == 31U { "sp" } else { @fmt.format!("x{}", code) }
+}
+
+///|
+fn dname(code : UInt32) -> String {
+  @fmt.format!("d{}", code)
+}
+
+///|
+fn sign_extend(val : UInt32, bits : Int32) -> Int32 {
+  let shift = 32 - bits
+  (val << shift).reinterpret_as_int() >> shift
+}
+
+///|
+fn hex_u32(w : UInt32) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i = 28; i >= 0; i = i - 4 {
+    let nib = ((w >> i) & 0xFU).reinterpret_as_int()
+    sb.write_char(digits.code_unit_at(nib).to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+/// Decodes a single 32-bit AArch64 (A64) instruction word to canonical text.
+/// Delegates uniform fixed-format instructions to macro-generated `disasm_table_int_word` and `disasm_table_fp_word`.
+pub fn disasm_word(word : UInt32, pc_offset~ : Int32 = 0) -> String {
+  if word == 0xD503_201FU {
+    return "nop"
+  }
+  if word == 0xD503_3BBFU {
+    return "dmb ish"
+  }
+  let rd = word & 0x1FU
+  let rn = (word >> 5) & 0x1FU
+  let rm = (word >> 16) & 0x1FU
+  let ra = (word >> 10) & 0x1FU
+  // Branches
+  if (word & 0xFC00_0000U) == 0x1400_0000U {
+    let off = sign_extend(word & 0x03FF_FFFFU, 26) << 2
+    return @fmt.format!("b #{}", pc_offset + off)
+  }
+  if (word & 0xFC00_0000U) == 0x9400_0000U {
+    let off = sign_extend(word & 0x03FF_FFFFU, 26) << 2
+    return @fmt.format!("bl #{}", pc_offset + off)
+  }
+  if (word & 0xFF00_0010U) == 0x5400_0000U {
+    let cond = Cond::from_code(word & 0xFU)
+    let off = sign_extend((word >> 5) & 0x7_FFFFU, 19) << 2
+    return @fmt.format!("b.{} #{}", cond.name(), pc_offset + off)
+  }
+  if (word & 0xFE00_0000U) == 0xB400_0000U {
+    let op = if ((word >> 24) & 1U) != 0U { "cbnz" } else { "cbz" }
+    let off = sign_extend((word >> 5) & 0x7_FFFFU, 19) << 2
+    return @fmt.format!("{} {}, #{}", op, xname(rd), pc_offset + off)
+  }
+  if (word & 0x7E00_0000U) == 0x3600_0000U {
+    let op = if ((word >> 24) & 1U) != 0U { "tbnz" } else { "tbz" }
+    let bit = (((word >> 31) & 1U) << 5) | ((word >> 19) & 0x1FU)
+    let off = sign_extend((word >> 5) & 0x3FFFU, 14) << 2
+    return @fmt.format!("{} {}, #{}, #{}", op, xname(rd), bit, pc_offset + off)
+  }
+  if (word & 0xFFFF_FC1FU) == 0xD65F_0000U {
+    return if rn == 30U { "ret" } else { @fmt.format!("ret {}", xname(rn)) }
+  }
+  if (word & 0xFFFF_FC1FU) == 0xD61F_0000U {
+    return @fmt.format!("br {}", xname(rn))
+  }
+  if (word & 0xFFFF_FC1FU) == 0xD63F_0000U {
+    return @fmt.format!("blr {}", xname(rn))
+  }
+  if (word & 0xFFE0_001FU) == 0xD420_0000U {
+    return @fmt.format!("brk #{}", (word >> 5) & 0xFFFFU)
+  }
+  if (word & 0x9F00_0000U) == 0x1000_0000U {
+    let immlo = (word >> 29) & 3U
+    let immhi = (word >> 5) & 0x7_FFFFU
+    let off = sign_extend((immhi << 2) | immlo, 21)
+    return @fmt.format!("adr {}, #{}", xname(rd), pc_offset + off)
+  }
+  if (word & 0x9F00_0000U) == 0x9000_0000U {
+    let immlo = (word >> 29) & 3U
+    let immhi = (word >> 5) & 0x7_FFFFU
+    let pages = sign_extend((immhi << 2) | immlo, 21)
+    return @fmt.format!("adrp {}, #{}", xname(rd), pages << 12)
+  }
+  // MOVZ / MOVN / MOVK (64-bit)
+  if (word & 0x9F80_0000U) == 0x9280_0000U {
+    let opc = (word >> 29) & 3U
+    let hw = ((word >> 21) & 3U) * 16U
+    let imm16 = (word >> 5) & 0xFFFFU
+    let mn = if opc == 0U {
+      "movn"
+    } else if opc == 2U { "movz" } else { "movk" }
+    let suf = if hw == 0U { "" } else { @fmt.format!(", lsl #{}", hw) }
+    return @fmt.format!("{} {}, #0x{}{}", mn, xname(rd), hex_u32(imm16), suf)
+  }
+  // ADD/ADDS/SUB/SUBS immediate (64-bit)
+  if (word & 0x9F00_0000U) == 0x9100_0000U {
+    let op = (word >> 29) & 3U
+    let sh = ((word >> 22) & 1U) != 0U
+    let imm12 = (word >> 10) & 0xFFFU
+    let imm_str = if sh {
+      @fmt.format!("#{}", imm12 << 12)
+    } else {
+      @fmt.format!("#{}", imm12)
+    }
+    if op == 3U && rd == 31U {
+      return @fmt.format!("cmp {}, {}", spname(rn), imm_str)
+    }
+    if op == 1U && rd == 31U {
+      return @fmt.format!("cmn {}, {}", spname(rn), imm_str)
+    }
+    let mn = match op {
+      0U => "add"
+      1U => "adds"
+      2U => "sub"
+      _ => "subs"
+    }
+    let dstr = if op == 0U || op == 2U { spname(rd) } else { xname(rd) }
+    return @fmt.format!("{} {}, {}, {}", mn, dstr, spname(rn), imm_str)
+  }
+  // ADD/ADDS/SUB/SUBS shifted register (64-bit)
+  if (word & 0x9F20_0000U) == 0x8B00_0000U {
+    let op = (word >> 29) & 3U
+    let shift_code = (word >> 22) & 3U
+    let imm6 = (word >> 10) & 0x3FU
+    let sname = match shift_code {
+      0U => "lsl"
+      1U => "lsr"
+      _ => "asr"
+    }
+    let suf = if imm6 == 0U {
+      ""
+    } else {
+      @fmt.format!(", {} #{}", sname, imm6)
+    }
+    if op == 3U && rd == 31U {
+      return @fmt.format!("cmp {}, {}{}", xname(rn), xname(rm), suf)
+    }
+    let mn = match op {
+      0U => "add"
+      1U => "adds"
+      2U => "sub"
+      _ => "subs"
+    }
+    return @fmt.format!(
+      "{} {}, {}, {}{}",
+      mn,
+      xname(rd),
+      xname(rn),
+      xname(rm),
+      suf,
+    )
+  }
+  // Logical register (64-bit) with mov / tst / mvn aliases
+  if (word & 0xFFE0_FC00U) == 0xAA00_0000U && rn == 31U {
+    return @fmt.format!("mov {}, {}", xname(rd), xname(rm))
+  }
+  if (word & 0x9FE0_FC00U) == 0x8A00_0000U {
+    let opc = (word >> 29) & 3U
+    if opc == 3U && rd == 31U {
+      return @fmt.format!("tst {}, {}", xname(rn), xname(rm))
+    }
+    let mn = match opc {
+      0U => "and"
+      1U => "orr"
+      2U => "eor"
+      _ => "ands"
+    }
+    return @fmt.format!("{} {}, {}, {}", mn, xname(rd), xname(rn), xname(rm))
+  }
+  if (word & 0xFFE0_FC00U) == 0xAA20_0000U && rn == 31U {
+    return @fmt.format!("mvn {}, {}", xname(rd), xname(rm))
+  }
+  // Logical immediate (64-bit)
+  if (word & 0x9F80_0000U) == 0x9200_0000U {
+    let opc = (word >> 29) & 3U
+    let n = (word >> 22) & 1U
+    let immr = (word >> 16) & 0x3FU
+    let imms = (word >> 10) & 0x3FU
+    let imm = decode_logical_imm64(n, immr, imms).reinterpret_as_int64()
+    let mn = match opc {
+      0U => "and"
+      1U => "orr"
+      2U => "eor"
+      _ => "ands"
+    }
+    return @fmt.format!("{} {}, {}, #{}", mn, spname(rd), xname(rn), imm)
+  }
+  // MADD / MUL / MSUB (64-bit)
+  if (word & 0xFFE0_8000U) == 0x9B00_0000U {
+    if ra == 31U {
+      return @fmt.format!("mul {}, {}, {}", xname(rd), xname(rn), xname(rm))
+    }
+    return @fmt.format!(
+      "madd {}, {}, {}, {}",
+      xname(rd),
+      xname(rn),
+      xname(rm),
+      xname(ra),
+    )
+  }
+  if (word & 0xFFE0_8000U) == 0x9B00_8000U {
+    return @fmt.format!(
+      "msub {}, {}, {}, {}",
+      xname(rd),
+      xname(rn),
+      xname(rm),
+      xname(ra),
+    )
+  }
+  // Macro-generated single-source ISA decode tables (ALU, Mem, Atomics, FP, NEON)
+  if disasm_table_int_word(word, rd, rn, rm, ra) is Some(decoded) {
+    return decoded
+  }
+  if disasm_table_fp_word(word, rd, rn, rm, ra) is Some(decoded) {
+    return decoded
+  }
+  // Shifts & Bitfield (UBFM/SBFM/BFM 64-bit & 32-bit)
+  if (word & 0xFFC0_0000U) == 0xD340_0000U {
+    let immr = (word >> 16) & 0x3FU
+    let imms = (word >> 10) & 0x3FU
+    if imms == 63U {
+      return @fmt.format!("lsr {}, {}, #{}", xname(rd), xname(rn), immr)
+    }
+    if imms + 1U == immr {
+      return @fmt.format!("lsl {}, {}, #{}", xname(rd), xname(rn), 63U - imms)
+    }
+    return @fmt.format!(
+      "ubfx {}, {}, #{}, #{}",
+      xname(rd),
+      xname(rn),
+      immr,
+      imms - immr + 1U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x9340_0000U {
+    let immr = (word >> 16) & 0x3FU
+    let imms = (word >> 10) & 0x3FU
+    if imms == 63U {
+      return @fmt.format!("asr {}, {}, #{}", xname(rd), xname(rn), immr)
+    }
+    return @fmt.format!(
+      "sbfx {}, {}, #{}, #{}",
+      xname(rd),
+      xname(rn),
+      immr,
+      imms - immr + 1U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x5300_0000U {
+    let lsb = (word >> 16) & 31U
+    let imms = (word >> 10) & 31U
+    if imms == 31U {
+      return @fmt.format!("lsr {}, {}, #{}", wname(rd), wname(rn), lsb)
+    }
+    if imms + 1U == lsb {
+      return @fmt.format!("lsl {}, {}, #{}", wname(rd), wname(rn), 32U - lsb)
+    }
+    return @fmt.format!(
+      "ubfx {}, {}, #{}, #{}",
+      wname(rd),
+      wname(rn),
+      lsb,
+      imms - lsb + 1U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x1300_0000U {
+    let lsb = (word >> 16) & 31U
+    let imms = (word >> 10) & 31U
+    if imms == 31U {
+      return @fmt.format!("asr {}, {}, #{}", wname(rd), wname(rn), lsb)
+    }
+    return @fmt.format!(
+      "sbfx {}, {}, #{}, #{}",
+      wname(rd),
+      wname(rn),
+      lsb,
+      imms - lsb + 1U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0xB340_0000U {
+    let lsb = (word >> 16) & 63U
+    let imms = (word >> 10) & 63U
+    return @fmt.format!(
+      "bfxil {}, {}, #{}, #{}",
+      xname(rd),
+      xname(rn),
+      lsb,
+      imms - lsb + 1U,
+    )
+  }
+  // CSEL / CSINC / CSET
+  if (word & 0xFFE0_0C00U) == 0x9A80_0000U {
+    let cond = Cond::from_code((word >> 12) & 0xFU)
+    return @fmt.format!(
+      "csel {}, {}, {}, {}",
+      xname(rd),
+      xname(rn),
+      xname(rm),
+      cond.name(),
+    )
+  }
+  if (word & 0xFFE0_0C00U) == 0x9A80_0400U {
+    let cond = Cond::from_code((word >> 12) & 0xFU)
+    if rn == 31U && rm == 31U {
+      return @fmt.format!("cset {}, {}", xname(rd), cond.invert().name())
+    }
+    return @fmt.format!(
+      "csinc {}, {}, {}, {}",
+      xname(rd),
+      xname(rn),
+      xname(rm),
+      cond.name(),
+    )
+  }
+  // Immediate Loads / Stores & Pairs
+  if (word & 0xFFC0_0000U) == 0xF940_0000U {
+    return @fmt.format!(
+      "ldr {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 8U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0xF900_0000U {
+    return @fmt.format!(
+      "str {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 8U,
+    )
+  }
+  if (word & 0xFFE0_0C00U) == 0xF840_0000U {
+    return @fmt.format!(
+      "ldur {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      sign_extend((word >> 12) & 0x1FFU, 9),
+    )
+  }
+  if (word & 0xFFE0_0C00U) == 0xF800_0000U {
+    return @fmt.format!(
+      "stur {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      sign_extend((word >> 12) & 0x1FFU, 9),
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x3940_0000U {
+    return @fmt.format!(
+      "ldrb {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      (word >> 10) & 0xFFFU,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x3900_0000U {
+    return @fmt.format!(
+      "strb {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      (word >> 10) & 0xFFFU,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x7940_0000U {
+    return @fmt.format!(
+      "ldrh {}, [{}, #{}]",
+      wname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 2U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0xB980_0000U {
+    return @fmt.format!(
+      "ldrsw {}, [{}, #{}]",
+      xname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 4U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0xFD40_0000U {
+    return @fmt.format!(
+      "ldr {}, [{}, #{}]",
+      dname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 8U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0xFD00_0000U {
+    return @fmt.format!(
+      "str {}, [{}, #{}]",
+      dname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 8U,
+    )
+  }
+  if (word & 0xFEC0_0000U) == 0xA880_0000U {
+    let mn = if ((word >> 22) & 1U) != 0U { "ldp" } else { "stp" }
+    let mode = (word >> 23) & 3U
+    let off = sign_extend((word >> 15) & 0x7FU, 7) * 8
+    let addr = if mode == 3U {
+      @fmt.format!("[{}, #{}]!", spname(rn), off)
+    } else if mode == 1U {
+      @fmt.format!("[{}], #{}", spname(rn), off)
+    } else {
+      @fmt.format!("[{}, #{}]", spname(rn), off)
+    }
+    return @fmt.format!("{} {}, {}, {}", mn, xname(rd), xname(ra), addr)
+  }
+  if (word & 0xFEC0_0000U) == 0x6C80_0000U {
+    let mn = if ((word >> 22) & 1U) != 0U { "ldp" } else { "stp" }
+    let mode = (word >> 23) & 3U
+    let off = sign_extend((word >> 15) & 0x7FU, 7) * 8
+    let addr = if mode == 3U {
+      @fmt.format!("[{}, #{}]!", spname(rn), off)
+    } else if mode == 1U {
+      @fmt.format!("[{}], #{}", spname(rn), off)
+    } else {
+      @fmt.format!("[{}, #{}]", spname(rn), off)
+    }
+    return @fmt.format!("{} {}, {}, {}", mn, dname(rd), dname(ra), addr)
+  }
+  // FP Special (fmov imm8, fcmp, fcsel)
+  if (word & 0xFFE0_1FE0U) == 0x1E60_1000U {
+    let imm8 = (word >> 13) & 0xFFU
+    return @fmt.format!("fmov {}, #{}", dname(rd), decode_fmov_imm64(imm8))
+  }
+  if (word & 0xFFE0_FC1FU) == 0x1E60_2000U {
+    return @fmt.format!("fcmp {}, {}", dname(rn), dname(rm))
+  }
+  if (word & 0xFFFF_FC1FU) == 0x1E60_2008U {
+    return @fmt.format!("fcmp {}, #0.0", dname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0x1E60_0C00U {
+    let cond = Cond::from_code((word >> 12) & 0xFU)
+    return @fmt.format!(
+      "fcsel {}, {}, {}, {}",
+      dname(rd),
+      dname(rn),
+      dname(rm),
+      cond.name(),
+    )
+  }
+  // 32-bit W aliases (subs/cmp, orr/mov, cmp_w_imm, cbz_w, cbnz_w, ror_w_imm)
+  if (word & 0xFFE0_FC00U) == 0x6B00_0000U {
+    if rd == 31U {
+      return @fmt.format!("cmp {}, {}", wname(rn), wname(rm))
+    }
+    return @fmt.format!("subs {}, {}, {}", wname(rd), wname(rn), wname(rm))
+  }
+  if (word & 0xFF80_001FU) == 0x7100_001FU {
+    return @fmt.format!("cmp {}, #{}", wname(rn), (word >> 10) & 0xFFFU)
+  }
+  if (word & 0xFFE0_FC00U) == 0x2A00_0000U {
+    if rn == 31U {
+      return @fmt.format!("mov {}, {}", wname(rd), wname(rm))
+    }
+    return @fmt.format!("orr {}, {}, {}", wname(rd), wname(rn), wname(rm))
+  }
+  if (word & 0xFF00_0000U) == 0x3400_0000U {
+    return @fmt.format!("cbz {}", wname(rd))
+  }
+  if (word & 0xFF00_0000U) == 0x3500_0000U {
+    return @fmt.format!("cbnz {}", wname(rd))
+  }
+  if (word & 0xFFE0_0000U) == 0x1380_0000U && rm == rn {
+    return @fmt.format!(
+      "ror {}, {}, #{}",
+      wname(rd),
+      wname(rn),
+      (word >> 10) & 31U,
+    )
+  }
+  // Extended 32-bit / pre / post memory
+  if (word & 0xFFE0_0C00U) == 0xB840_0000U {
+    return @fmt.format!("ldur {}, [{}]", wname(rd), spname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0xB800_0000U {
+    return @fmt.format!("stur {}, [{}]", wname(rd), spname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0xF840_0400U {
+    return @fmt.format!("ldr {}, [{}], #imm9", xname(rd), spname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0xF800_0400U {
+    return @fmt.format!("str {}, [{}], #imm9", xname(rd), spname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0xB840_0400U {
+    return @fmt.format!("ldr {}, [{}], #imm9", wname(rd), spname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0xF840_0C00U {
+    return @fmt.format!("ldr {}, [{}, #imm9]!", xname(rd), spname(rn))
+  }
+  if (word & 0xFFE0_0C00U) == 0xF800_0C00U {
+    return @fmt.format!("str {}, [{}, #imm9]!", xname(rd), spname(rn))
+  }
+  if (word & 0xFFC0_0000U) == 0xB940_0000U {
+    return @fmt.format!(
+      "ldr {}, [{}, #{}]",
+      wname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 4U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0xB900_0000U {
+    return @fmt.format!(
+      "str {}, [{}, #{}]",
+      wname(rd),
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 4U,
+    )
+  }
+  // NEON 128-bit SIMD specials
+  if (word & 0xFFC0_0000U) == 0x3DC0_0000U {
+    return @fmt.format!(
+      "ldr q{}, [{}, #{}]",
+      rd,
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 16U,
+    )
+  }
+  if (word & 0xFFC0_0000U) == 0x3D80_0000U {
+    return @fmt.format!(
+      "str q{}, [{}, #{}]",
+      rd,
+      spname(rn),
+      ((word >> 10) & 0xFFFU) * 16U,
+    )
+  }
+  if (word & 0xFFFF_FC00U) == 0x4E01_0C00U {
+    return @fmt.format!("dup v{}.16b, {}", rd, wname(rn))
+  }
+  if (word & 0xFFFF_FC00U) == 0x4E31_B800U {
+    return @fmt.format!("addv b{}, v{}.16b", rd, rn)
+  }
+  if (word & 0xFFEF_FC00U) == 0x4E08_3C00U {
+    return @fmt.format!("umov {}, v{}.d[{}]", xname(rd), rn, (word >> 20) & 1U)
+  }
+  @fmt.format!(".word 0x{}", hex_u32(word))
+}
+
+///|
+/// Disassembles a little-endian AArch64 machine-code buffer line by line.
+pub fn disasm_bytes(code : Bytes, base_offset~ : Int32 = 0) -> String {
+  let sb = StringBuilder()
+  let mut off = 0
+  while off + 4 <= code.length() {
+    let word : UInt32 = code[off].to_uint() | (code[off + 1].to_uint() << 8) |
+      (code[off + 2].to_uint() << 16) |
+      (code[off + 3].to_uint() << 24)
+    if off > 0 {
+      sb.write_char('\n')
+    }
+    let pc = base_offset + off
+    sb.write_string(hex_u32(pc.reinterpret_as_uint()))
+    sb.write_string(": ")
+    sb.write_string(hex_u32(word))
+    sb.write_string("  ")
+    sb.write_string(disasm_word(word, pc_offset=pc))
+    off += 4
+  }
+  sb.to_string()
+}

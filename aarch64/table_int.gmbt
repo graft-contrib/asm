@@ -1,0 +1,102 @@
+///|
+// Declarative single-source AArch64 integer, memory, and atomic ISA encoder &
+// disassembler table. Every opcode is statically validated against its operand
+// bitmask at compile time by `asm/internal/macros` (`@isa_gen.a64_table!`).
+const A64IsaIntTable = @isa_gen.a64_table! {
+  disasm_fn: disasm_table_int_word;
+
+  // 64-bit 3-GPR ALU & Bit Manipulation
+  gpr3_x: adds, adds, 0xAB00_0000, adds, nodisasm;
+  gpr3_x: subs, subs, 0xEB00_0000, subs, nodisasm;
+  gpr3_x: smulh, smulh, 0x9B40_7C00;
+  gpr3_x: sdiv, sdiv, 0x9AC0_0C00;
+  gpr3_x: udiv, udiv, 0x9AC0_0800;
+  gpr3_x: and_reg, and, 0x8A00_0000, and, nodisasm;
+  gpr3_x: orr_reg, orr, 0xAA00_0000, orr, nodisasm;
+  gpr3_x: eor_reg, eor, 0xCA00_0000, eor, nodisasm;
+  gpr3_x: lsl_reg, lsl, 0x9AC0_2000, lsl;
+  gpr3_x: lsr_reg, lsr, 0x9AC0_2400, lsr;
+  gpr3_x: asr_reg, asr, 0x9AC0_2800, asr;
+  gpr3_x: bic, bic, 0x8A20_0000;
+  gpr3_x: bics, bics, 0xEA20_0000;
+
+  // 32-bit (W) 3-GPR ALU
+  gpr3_w: sub_w, sub, 0x4B00_0000;
+  gpr3_w: adds_w, adds, 0x2B00_0000;
+  gpr3_w: subs_w, subs, 0x6B00_0000, subs_w, nodisasm;
+  gpr3_w: and_w, and, 0x0A00_0000;
+  gpr3_w: orr_w, orr, 0x2A00_0000, orr_w, nodisasm;
+  gpr3_w: eor_w, eor, 0x4A00_0000;
+  gpr3_w: mul_w, mul, 0x1B00_7C00;
+  gpr3_w: add_w, add, 0x0B00_0000;
+
+  // 64-bit 2-GPR Bit Manipulation
+  gpr2_x: clz, clz, 0xDAC0_1000;
+  gpr2_x: rbit, rbit, 0xDAC0_0000;
+  gpr2_x: rev, rev, 0xDAC0_0C00;
+
+  // 64-bit 4-GPR Multiply-Add/Sub
+  gpr4_x: madd, madd, 0x9B00_0000;
+  gpr4_x: msub, msub, 0x9B00_8000;
+
+  // Move-Wide Immediate (16-bit chunk + hw shift)
+  mov_wide: movz, movz, 0xD280_0000;
+  mov_wide: movn, movn, 0x9280_0000;
+  mov_wide: movk, movk, 0xF280_0000;
+
+  // Bitfield Extract / Insert
+  bitfield: ubfx, ubfx, 0xD340_0000, 64;
+  bitfield: sbfx, sbfx, 0x9340_0000, 64;
+  bitfield: ubfx_w, ubfx, 0x5300_0000, 32;
+  bitfield: sbfx_w, sbfx, 0x1300_0000, 32;
+  bitfield: bfxil, bfxil, 0xB340_0000, 64;
+
+  // Unscaled & Pre/Post-Indexed Memory (simm9)
+  mem_simm9: ldur, ldur, 0xF840_0000;
+  mem_simm9: stur, stur, 0xF800_0000;
+  mem_simm9: ldur_w, ldur, 0xB840_0000;
+  mem_simm9: stur_w, stur, 0xB800_0000;
+  mem_simm9: ldr_post, ldr, 0xF840_0400;
+  mem_simm9: str_post, str, 0xF800_0400;
+  mem_simm9: ldr_w_post, ldr, 0xB840_0400;
+  mem_simm9: ldr_pre, ldr, 0xF840_0C00;
+  mem_simm9: str_pre, str, 0xF800_0C00;
+
+  // Load/Store Pair (GPR & FPR)
+  mem_pair_x: stp, stp, 0xA900_0000;
+  mem_pair_x: ldp, ldp, 0xA940_0000;
+  mem_pair_x: stp_pre, stp, 0xA980_0000;
+  mem_pair_x: ldp_post, ldp, 0xA8C0_0000;
+  mem_pair_d: stp_d, stp, 0x6D00_0000;
+  mem_pair_d: ldp_d, ldp, 0x6D40_0000;
+  mem_pair_d: stp_d_pre, stp, 0x6D80_0000;
+  mem_pair_d: ldp_d_post, ldp, 0x6CC0_0000;
+
+  // Scaled Unsigned Immediate Memory (uimm12)
+  mem_uimm12: ldrb_imm, ldrb, 0x3940_0000, 0, x;
+  mem_uimm12: strb_imm, strb, 0x3900_0000, 0, x;
+  mem_uimm12: ldrh_imm, ldrh, 0x7940_0000, 1, x;
+  mem_uimm12: ldr_w_imm, ldr, 0xB940_0000, 2, w;
+  mem_uimm12: str_w_imm, str, 0xB900_0000, 2, w;
+  mem_uimm12: ldrsw_imm, ldrsw, 0xB980_0000, 2, x;
+  mem_uimm12: ldr_q_imm, ldr, 0x3DC0_0000, 4, q;
+  mem_uimm12: str_q_imm, str, 0x3D80_0000, 4, q;
+
+  // Register-Indexed Memory
+  mem_reg_idx: ldr_reg_lsl3, ldr, 0xF860_7800, x, lsl #3;
+  mem_reg_idx: str_reg_lsl3, str, 0xF820_7800, x, lsl #3;
+  mem_reg_idx: ldrb_reg, ldrb, 0x3860_6800, x, none;
+  mem_reg_idx: strb_reg, strb, 0x3820_6800, x, none;
+  mem_reg_idx: ldr_w_reg_lsl2, ldr, 0xB860_7800, w, lsl #2;
+  mem_reg_idx: ldrsw_reg_lsl2, ldrsw, 0xB8A0_7800, x, lsl #2;
+  mem_reg_idx: str_w_reg_lsl2, str, 0xB820_7800, w, lsl #2;
+  mem_reg_idx: ldr_d_reg_lsl3, ldr, 0xFC60_7800, d, lsl #3;
+  mem_reg_idx: str_d_reg_lsl3, str, 0xFC20_7800, d, lsl #3;
+
+  // Atomics
+  atomic2: ldar, ldar, 0xC8DF_FC00;
+  atomic2: stlr, stlr, 0xC89F_FC00;
+  atomic2: ldaxr, ldaxr, 0xC85F_FC00;
+  atomic3: stlxr, stlxr, 0xC800_FC00, w;
+  atomic3: casal, casal, 0xC8E0_FC00, x;
+}

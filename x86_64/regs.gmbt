@@ -1,0 +1,116 @@
+///|
+/// x86-64 integer operand width.
+#derive(Debug, Eq, Hash)
+pub(all) enum Width {
+  W8
+  W16
+  W32
+  W64
+}
+
+///|
+/// x86-64 64-bit general-purpose register (`Rax..R15`).
+#derive(Debug, Eq, Hash)
+pub struct Gpr {
+  index : UInt32 // 0..15
+}
+
+///|
+pub fn Gpr::from_index(index : Int32) -> Gpr {
+  { index: index.reinterpret_as_uint() & 0xFU, }
+}
+
+///|
+pub fn Gpr::code(self : Gpr) -> UInt32 {
+  self.index & 0xFU
+}
+
+///|
+pub fn Gpr::low(self : Gpr) -> UInt32 {
+  self.index & 7U
+}
+
+///|
+pub fn Gpr::is_ext(self : Gpr) -> Bool {
+  (self.index & 8U) != 0U
+}
+
+///|
+// Single-source 16-entry x86-64 GPR table generating `pub let rax..r15`,
+// `Gpr::{name, name32, name8}`, and internal disasm name lookups.
+const X64GprTable = @isa_gen.x64_gpr_table! {
+  0: rax, eax, al;
+  1: rcx, ecx, cl;
+  2: rdx, edx, dl;
+  3: rbx, ebx, bl;
+  4: rsp, esp, spl;
+  5: rbp, ebp, bpl;
+  6: rsi, esi, sil;
+  7: rdi, edi, dil;
+  8: r8, r8d, r8b;
+  9: r9, r9d, r9b;
+  10: r10, r10d, r10b;
+  11: r11, r11d, r11b;
+  12: r12, r12d, r12b;
+  13: r13, r13d, r13b;
+  14: r14, r14d, r14b;
+  15: r15, r15d, r15b;
+}
+
+///|
+/// x86-64 SSE register (`Xmm0..Xmm15`).
+#derive(Debug, Eq, Hash)
+pub struct Xmm {
+  index : UInt32
+}
+
+///|
+pub fn Xmm::from_index(index : Int32) -> Xmm {
+  { index: index.reinterpret_as_uint() & 0xFU, }
+}
+
+///|
+pub fn Xmm::low(self : Xmm) -> UInt32 {
+  self.index & 7U
+}
+
+///|
+pub fn Xmm::is_ext(self : Xmm) -> Bool {
+  (self.index & 8U) != 0U
+}
+
+///|
+pub fn Xmm::name(self : Xmm) -> String {
+  @fmt.format!("xmm{}", self.index & 0xFU)
+}
+
+///|
+/// x86-64 condition codes (`0..15`), generated from one validated table.
+const X64CondTable = @isa_gen.enum_table! {
+  header: Cond, 4, hash+invert+priv_cond_name;
+  O: 0, o;
+  No: 1, no;
+  B: 2, b;
+  Ae: 3, ae;
+  E: 4, e;
+  Ne: 5, ne;
+  Be: 6, be;
+  A: 7, a;
+  S: 8, s;
+  Ns: 9, ns;
+  P: 10, p;
+  Np: 11, np;
+  L: 12, l;
+  Ge: 13, ge;
+  Le: 14, le;
+  G: 15, g;
+}
+
+///|
+/// x86-64 memory addressing operand.
+#derive(Debug, Eq)
+pub(all) enum Mem {
+  BaseDisp(Gpr, Int32)
+  BaseIndexScaleDisp(Gpr, Gpr, Int32, Int32) // scale in {1, 2, 4, 8}
+  RipRel(Int32)
+}

@@ -1,0 +1,315 @@
+///|
+fn mk_tag_site(
+  name : String,
+  parts : Array[String],
+  args~ : Array[String] = [],
+) -> @elab.TermSite {
+  let tparts : Array[@elab.TextPart] = []
+  let splices : Array[@elab.Syntax] = []
+  let mut cursor = 0
+  for i, p in parts {
+    let s = @elab.Span::new(Empty, cursor, cursor + p.length())
+    tparts.push({ site_id: 0, part_idx: i, text: p, span: s, })
+    cursor += p.length()
+    if i < args.length() {
+      let a = args[i]
+      let aspan = @elab.Span::new(Empty, cursor, cursor + a.length())
+      splices.push(@elab.Syntax::from_raw(a, kind=Expr, span=aspan))
+      cursor += a.length()
+    }
+  }
+  @elab.TermSite::Tag(
+    macro_alias="asm",
+    name~,
+    delim="$|",
+    parts=tparts,
+    splices~,
+    span=@elab.Span::new(Empty, 0, cursor),
+  )
+}
+
+///|
+fn compact_quote_ws(s : String) -> String {
+  let sb = StringBuilder()
+  let len = s.length()
+  let mut i = 0
+  let mut prev : UInt16 = 0
+  while i < len {
+    let cu = s.code_unit_at(i)
+    if cu == 0x20 {
+      let mut j = i + 1
+      while j < len && s.code_unit_at(j) == 0x20 {
+        j += 1
+      }
+      let next : UInt16 = if j < len { s.code_unit_at(j) } else { 0 }
+      let drop = prev == 0x28 || next == 0x2C || next == 0x29
+      if !drop {
+        sb.write_char(' ')
+        prev = 0x20
+      }
+      i = j
+    } else {
+      sb.write_char(cu.to_int().unsafe_to_char())
+      prev = cu
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn run_tag_diag(
+  f : (@elab.TermCtx, @elab.TermSite) -> @elab.TermOut raise @elab.ElabFail,
+  name : String,
+  parts : Array[String],
+  args~ : Array[String] = [],
+  recorded~ : Array[(String, @elab.Ty?)] = [],
+) -> Result[String, @elab.Diag] {
+  let mut next_id = 0
+  let ctx = @elab.TermCtx::mock(
+    pkg_name="test/pkg",
+    elab_expr=fn(stx, expected) {
+      recorded.push((stx.raw, expected))
+      let id : @elab.ExprId = { index: next_id, slot_gen: 0, body_gen: 0, }
+      next_id += 1
+      let ty = match expected {
+        Some(t) => t
+        None => Prim(Int)
+      }
+      { id, ty, span: stx.span, is_postponed: false, }
+    },
+  )
+  let site = mk_tag_site(name, parts, args~)
+  try {
+    match f(ctx, site) {
+      Quoted(quote~, ..) => Ok(compact_quote_ws(quote.render_debug()))
+      Expr(id) => Ok("<expr#\{id.index}>")
+      Recovered(..) => Err(@elab.Diag::error("recovered"))
+    }
+  } catch {
+    @elab.ElabFail::Failed(d) => Err(d)
+    @elab.ElabFail::Postponed(_, _, _, reason) =>
+      Err(@elab.Diag::error("postponed: \{reason}"))
+    @elab.ElabFail::PostponedType(_, _, reason) =>
+      Err(@elab.Diag::error("postponed type: \{reason}"))
+    @elab.ElabFail::PostponedMeta(_, _, _, _, reason) =>
+      Err(@elab.Diag::error("postponed meta: \{reason}"))
+    @elab.ElabFail::StaleHandle(msg) => Err(@elab.Diag::error("stale: \{msg}"))
+  }
+}
+
+///|
+fn run_tag(
+  f : (@elab.TermCtx, @elab.TermSite) -> @elab.TermOut raise @elab.ElabFail,
+  name : String,
+  parts : Array[String],
+  args~ : Array[String] = [],
+  recorded~ : Array[(String, @elab.Ty?)] = [],
+) -> Result[String, String] {
+  match run_tag_diag(f, name, parts, args~, recorded~) {
+    Ok(code) => Ok(code)
+    Err(d) => Err(d.message)
+  }
+}
+
+///|
+test "a64 tag expands labels, ALU, FP, and elaborated ExprId splices" {
+  let recorded : Array[(String, @elab.Ty?)] = []
+  let res = run_tag(
+    elab_a64,
+    "a64",
+    [
+      "  mov x2, xzr\nloop:\n  cmp x0, x1\n  b.ge done\n  add x2, x2, x0\n  add x0, x0, #",
+      "\n  b loop\ndone:\n  mov x0, x2\n  ret\n",
+    ],
+    args=["step"],
+    recorded~,
+  )
+  guard res is Ok(code) else { fail("expected Ok") }
+  assert_eq(recorded.length(), 1)
+  assert_eq(recorded[0].0, "step")
+  assert_eq(recorded[0].1, Some(@elab.Ty::Prim(Int)))
+  assert_true(code.contains("let __lbl_loop = __e.new_label()"))
+  assert_true(code.contains("__e.b_cond(@aarch64.Ge, __lbl_done)"))
+  assert_true(
+    code.contains("__e.add_imm(@aarch64.x0, @aarch64.x0, (<expr#0>))"),
+  )
+  assert_true(code.contains("__e.ret()"))
+
+  let fpr_neg = run_tag(elab_a64, "a64", ["str d0, [x0, #-8]"])
+  guard fpr_neg is Ok(fpr_neg_code) else { fail("expected Ok") }
+  assert_true(
+    fpr_neg_code.contains("__e.str_d_imm(@aarch64.Fpr::d(0), @aarch64.x0, -8)"),
+  )
+  let fpr_unscaled_pos = run_tag(elab_a64, "a64", ["ldr d0, [x0, #4]"])
+  guard fpr_unscaled_pos is Ok(fpr_pos_code) else { fail("expected Ok") }
+  assert_true(
+    fpr_pos_code.contains("__e.ldr_d_imm(@aarch64.Fpr::d(0), @aarch64.x0, 4)"),
+  )
+  let log_ok = run_tag(elab_a64, "a64", ["and x0, x1, #0xFF"])
+  guard log_ok is Ok(log_code) else { fail("expected Ok") }
+  assert_true(log_code.contains("__e.and_imm(@aarch64.x0, @aarch64.x1, 255UL)"))
+}
+
+///|
+test "a64 tag rejects invalid registers, width mismatch, sp/xzr misuse, truncation, and bad stp/ldp" {
+  let bad_x31 = run_tag_diag(elab_a64, "a64", ["add x31, x0, x1"])
+  guard bad_x31 is Err(x31_diag) else { fail("expected Err") }
+  let mut has_xzr_note = false
+  for n in x31_diag.notes {
+    if n.contains("xzr") {
+      has_xzr_note = true
+    }
+  }
+  assert_true(has_xzr_note)
+  assert_true(!x31_diag.message.contains("\nerror:"))
+  let cases : Array[#(src : String, want_err : String)] = [
+    #(src = "add x0, w1, x2", want_err = "width mismatch"),
+    #(src = "add sp, x0, x1", want_err = "does not accept stack pointer"),
+    #(src = "ldr x0, [xzr, #8]", want_err = "cannot be `xzr`"),
+    #(src = "add x0, x1, #5000", want_err = "out of range 0..4095"),
+    #(src = "lsl w0, w1, #40", want_err = "out of range 0..31"),
+    #(src = "stp x29, x30, [sp, #-12]!", want_err = "8-byte aligned"),
+    #(src = "b missing_target", want_err = "undefined label"),
+    #(src = "top:\nnop\ntop:\nret", want_err = "duplicate label"),
+    #(src = "ret w0", want_err = "requires 64-bit"),
+    #(src = "br w1", want_err = "requires 64-bit"),
+    #(src = "blr w2", want_err = "requires 64-bit"),
+    #(src = "mov w0, #42", want_err = "requires 64-bit"),
+    #(src = "movz w0, #42", want_err = "requires 64-bit"),
+    #(src = "movk w0, #1, lsl #16", want_err = "requires 64-bit"),
+    #(src = "cset w0, eq", want_err = "requires 64-bit"),
+    #(src = "csel w0, x1, x2, eq", want_err = "width mismatch"),
+    #(src = "csel w0, w1, w2, eq", want_err = "requires 64-bit"),
+    #(src = "stp w0, x1, [sp, #-16]!", want_err = "width mismatch"),
+    #(src = "stp w0, w1, [sp, #-16]!", want_err = "requires 64-bit"),
+    #(src = "ldr d0, [x0, #260]", want_err = "out of encodable range"),
+    #(src = "str d0, [x0, #-264]", want_err = "out of encodable range"),
+    #(src = "and x0, x1, #0x5", want_err = "not encodable in AArch64"),
+    #(src = "orr x0, x1, #0", want_err = "not encodable in AArch64"),
+    #(src = "eor x0, x1, #-1", want_err = "not encodable in AArch64"),
+    #(src = "ldr w0, [sp, #4]!", want_err = "pre-indexed 32-bit"),
+    #(
+      src = "mov x0, #99999999999999999999",
+      want_err = "unknown AArch64 register",
+    ),
+    #(src = "ldr x0, [x1, #0x1_0000_0008]", want_err = "exceeds 32-bit range"),
+    #(
+      src = "stp x0, x1, [sp, #-16]!, #32",
+      want_err = "cannot combine pre-index",
+    ),
+    #(src = "ldp x0, x1, [sp, #8], #16", want_err = "without a bracket offset"),
+    #(
+      src = "ldp x0, x1, [sp], #0x1_0000_0010",
+      want_err = "exceeds 32-bit range",
+    ),
+    #(
+      src = ".into foo.bar()\nnop",
+      want_err = "expects an emitter splice or identifier",
+    ),
+  ]
+  for c in cases {
+    let #(src~, want_err~) = c
+    let resp = run_tag(elab_a64, "a64", [src])
+    guard resp is Err(msg) else { fail("expected Err for \{src}") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+  let mov_w_splice = run_tag(elab_a64, "a64", ["mov w0, #", ""], args=["k"])
+  guard mov_w_splice is Err(mw_err) else { fail("expected Err") }
+  assert_true(mw_err.contains("requires 64-bit"))
+
+  let unused_splice = run_tag(elab_a64, "a64", ["nop ; ", ""], args=["ignored"])
+  guard unused_splice is Err(un_err) else { fail("expected Err") }
+  assert_true(un_err.contains("unused splice"))
+}
+
+///|
+test "label mangling keeps dot and underscore labels strictly disjoint" {
+  let res = run_tag(
+    elab_a64,
+    "a64",
+    ["foo.bar:\n  b foo_bar\nfoo_bar:\n  b foo.bar\n"],
+  )
+  guard res is Ok(code) else { fail("expected Ok") }
+  assert_true(code.contains("let __lbl_foo_dbar = __e.new_label()"))
+  assert_true(code.contains("let __lbl_foo_ubar = __e.new_label()"))
+  assert_true(code.contains("__e.b(__lbl_foo_ubar)"))
+  assert_true(code.contains("__e.b(__lbl_foo_dbar)"))
+  assert_true(
+    parse_i64_lit("9223372036854775807") is Some(9_223_372_036_854_775_807L),
+  )
+  assert_true(
+    parse_i64_lit("-9223372036854775808") is Some(-9_223_372_036_854_775_808L),
+  )
+  assert_true(parse_i64_lit("9223372036854775808") is None)
+  assert_true(parse_i64_lit("-9223372036854775809") is None)
+}
+
+///|
+test "x64 tag expands SIB addressing, SSE, local labels, and .into splice" {
+  let recorded : Array[(String, @elab.Ty?)] = []
+  let res = run_tag(
+    elab_x64,
+    "x64",
+    [
+      "  .into ",
+      "\n  push rbp\n  mov rbp, rsp\n  mov rax, [rdi + rsi*8 + 16]\n  addsd xmm0, xmm1\n  cmp rcx, 0\n  je exit\n  sub rcx, 1\nexit:\n  pop rbp\n  ret\n",
+    ],
+    args=["my_emit"],
+    recorded~,
+  )
+  guard res is Ok(code) else { fail("expected Ok") }
+  assert_eq(recorded.length(), 1)
+  assert_eq(recorded[0].0, "my_emit")
+  assert_true(code.contains("let __e : @x86_64.Emitter = <expr#0>"))
+  assert_true(
+    code.contains(
+      "__e.mov_rm(@x86_64.rax, @x86_64.BaseIndexScaleDisp(@x86_64.rdi, @x86_64.rsi, 8, 16))",
+    ),
+  )
+  assert_true(
+    code.contains(
+      "__e.addsd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(1))",
+    ),
+  )
+  assert_true(code.contains("__e.jcc(@x86_64.E, __lbl_exit)"))
+}
+
+///|
+test "x64 tag rejects rsp SIB index, bad scale, width mismatch, bad reg, and 32-bit truncation" {
+  let rsp_idx = run_tag(elab_x64, "x64", ["mov rax, [rdi + rsp*8]"])
+  guard rsp_idx is Err(rsp_err) else { fail("expected Err") }
+  assert_true(rsp_err.contains("SIB index"))
+  assert_true(!rsp_err.contains("\nerror:"))
+  let cases : Array[#(src : String, want_err : String)] = [
+    #(src = "mov rax, [rdi + rsi*3]", want_err = "scale 3"),
+    #(src = "add rax, ecx", want_err = "width mismatch"),
+    #(src = "mov r16, rax", want_err = "unknown x86-64 register"),
+    #(src = "shl eax, 33", want_err = "out of range 0..31"),
+    #(src = "mov rax, [rip + rax + 16]", want_err = "cannot combine `rip`"),
+    #(src = "mov rax, [rip + rsi*8]", want_err = "cannot combine `rip`"),
+    #(src = "mov rax, [rdi + rsi + rdx]", want_err = "duplicate SIB index"),
+    #(src = "mov rax, [rdi + rsi*8 + rdx*4]", want_err = "duplicate SIB index"),
+    #(src = "jmp eax", want_err = "indirect `jmp` requires a 64-bit GPR"),
+    #(src = "call edx", want_err = "indirect `call` requires a 64-bit GPR"),
+    #(
+      src = "mov rax, [rdi + 0x1_0000_0008]",
+      want_err = "exceeds signed 32-bit range",
+    ),
+    #(src = "mov eax, 0x1_0000_0001", want_err = "exceeds 32-bit range"),
+    #(
+      src = "mov rax, [rdi + rsi*0x1_0000_0004]",
+      want_err = "invalid x86-64 SIB scale",
+    ),
+    #(
+      src = ".into a + b\nnop",
+      want_err = "expects an emitter splice or identifier",
+    ),
+  ]
+  for c in cases {
+    let #(src~, want_err~) = c
+    let resp = run_tag(elab_x64, "x64", [src])
+    guard resp is Err(msg) else { fail("expected Err for \{src}") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+}

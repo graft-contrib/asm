@@ -1,0 +1,399 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/asm/aarch64"
+
+import {
+  "graft-contrib/asm",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn decode_fmov_imm64(UInt32) -> Double
+
+pub fn decode_logical_imm64(UInt32, UInt32, UInt32) -> UInt64
+
+pub fn disasm_bytes(Bytes, base_offset? : Int32) -> String
+
+pub fn disasm_word(UInt32, pc_offset? : Int32) -> String
+
+pub fn encode_b_rel(Int32) -> UInt32 raise @asm.AsmError
+
+pub fn encode_fmov_imm64(Double) -> UInt32?
+
+pub fn encode_logical_imm64(UInt64) -> (UInt32, UInt32, UInt32)?
+
+pub let sp : Gpr
+
+pub let x0 : Gpr
+
+pub let x1 : Gpr
+
+pub let x10 : Gpr
+
+pub let x11 : Gpr
+
+pub let x12 : Gpr
+
+pub let x13 : Gpr
+
+pub let x14 : Gpr
+
+pub let x15 : Gpr
+
+pub let x16 : Gpr
+
+pub let x17 : Gpr
+
+pub let x18 : Gpr
+
+pub let x19 : Gpr
+
+pub let x2 : Gpr
+
+pub let x20 : Gpr
+
+pub let x21 : Gpr
+
+pub let x22 : Gpr
+
+pub let x23 : Gpr
+
+pub let x24 : Gpr
+
+pub let x25 : Gpr
+
+pub let x26 : Gpr
+
+pub let x27 : Gpr
+
+pub let x28 : Gpr
+
+pub let x29 : Gpr
+
+pub let x3 : Gpr
+
+pub let x30 : Gpr
+
+pub let x4 : Gpr
+
+pub let x5 : Gpr
+
+pub let x6 : Gpr
+
+pub let x7 : Gpr
+
+pub let x8 : Gpr
+
+pub let x9 : Gpr
+
+pub let xzr : Gpr
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Addr {
+  Base(Gpr)
+  BaseOff(Gpr, Int32)
+  PreIdx(Gpr, Int32)
+  PostIdx(Gpr, Int32)
+  RegOff(Gpr, Gpr, Int32)
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum Cond {
+  Eq
+  Ne
+  Hs
+  Lo
+  Mi
+  Pl
+  Vs
+  Vc
+  Hi
+  Ls
+  Ge
+  Lt
+  Gt
+  Le
+  Al
+  Nv
+}
+pub fn Cond::code(Self) -> UInt32
+pub fn Cond::from_code(UInt32) -> Self
+pub fn Cond::invert(Self) -> Self
+pub fn Cond::name(Self) -> String
+
+pub struct Emitter {
+  buf : @asm.CodeBuf
+  labels : @asm.LabelTable
+  relocs : @asm.RelocTable
+}
+pub fn Emitter::add(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::add_16b(Self, VReg, VReg, VReg) -> Unit
+pub fn Emitter::add_imm(Self, Gpr, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::add_lo12_extern(Self, Gpr, Gpr, String) -> Unit raise @asm.AsmError
+pub fn Emitter::add_shifted(Self, Gpr, Gpr, Gpr, Shift, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::add_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::adds(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::adds_imm(Self, Gpr, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::adds_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::addv_16b(Self, VReg, VReg) -> Unit
+pub fn Emitter::adr(Self, Gpr, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::adrp_extern(Self, Gpr, String) -> Unit raise @asm.AsmError
+pub fn Emitter::align(Self, Int32) -> Unit
+pub fn Emitter::and_16b(Self, VReg, VReg, VReg) -> Unit
+pub fn Emitter::and_imm(Self, Gpr, Gpr, UInt64) -> Unit raise @asm.AsmError
+pub fn Emitter::and_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::and_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::asr_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::asr_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::asr_w_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::b(Self, @asm.Label) -> Unit
+pub fn Emitter::b_cond(Self, Cond, @asm.Label) -> Unit
+pub fn Emitter::bfxil(Self, Gpr, Gpr, Int32, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::bic(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::bic_imm(Self, Gpr, Gpr, UInt64) -> Unit raise @asm.AsmError
+pub fn Emitter::bics(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::bind(Self, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::bl(Self, @asm.Label) -> Unit
+pub fn Emitter::bl_extern(Self, String) -> Unit
+pub fn Emitter::blr(Self, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::br(Self, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::brk(Self, imm16? : UInt32) -> Unit
+pub fn Emitter::casal(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::cbnz(Self, Gpr, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::cbnz_w(Self, Gpr, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::cbz(Self, Gpr, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::cbz_w(Self, Gpr, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::clz(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::cmeq_16b(Self, VReg, VReg, VReg) -> Unit
+pub fn Emitter::cmhi_16b(Self, VReg, VReg, VReg) -> Unit
+pub fn Emitter::cmn_imm(Self, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::cmp(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::cmp_imm(Self, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::cmp_shifted(Self, Gpr, Gpr, Shift, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::cmp_w(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::cmp_w_imm(Self, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::csel(Self, Gpr, Gpr, Gpr, Cond) -> Unit raise @asm.AsmError
+pub fn Emitter::cset(Self, Gpr, Cond) -> Unit raise @asm.AsmError
+pub fn Emitter::csinc(Self, Gpr, Gpr, Gpr, Cond) -> Unit raise @asm.AsmError
+pub fn Emitter::dmb_ish(Self) -> Unit
+pub fn Emitter::dup_16b(Self, VReg, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::emit_word(Self, UInt32) -> Unit
+pub fn Emitter::eor_16b(Self, VReg, VReg, VReg) -> Unit
+pub fn Emitter::eor_imm(Self, Gpr, Gpr, UInt64) -> Unit raise @asm.AsmError
+pub fn Emitter::eor_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::eor_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::fabs(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::fadd(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn Emitter::fcmp(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::fcmp_zero(Self, Fpr) -> Unit
+pub fn Emitter::fcsel(Self, Fpr, Fpr, Fpr, Cond) -> Unit
+pub fn Emitter::fcvtzs_d_to_x(Self, Gpr, Fpr) -> Unit raise @asm.AsmError
+pub fn Emitter::fdiv(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn Emitter::finish(Self) -> Bytes raise @asm.AsmError
+pub fn Emitter::fmadd(Self, Fpr, Fpr, Fpr, Fpr) -> Unit
+pub fn Emitter::fmov_d(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::fmov_d_imm(Self, Fpr, Double) -> Unit raise @asm.AsmError
+pub fn Emitter::fmov_d_to_x(Self, Gpr, Fpr) -> Unit raise @asm.AsmError
+pub fn Emitter::fmov_x_to_d(Self, Fpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::fmsub(Self, Fpr, Fpr, Fpr, Fpr) -> Unit
+pub fn Emitter::fmul(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn Emitter::fneg(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::frintm(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::frintn(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::frintp(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::fsqrt(Self, Fpr, Fpr) -> Unit
+pub fn Emitter::fsub(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn Emitter::ldar(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldaxr(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldp(Self, Gpr, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldp_d(Self, Fpr, Fpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldp_d_post(Self, Fpr, Fpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldp_post(Self, Gpr, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_addr(Self, Width, Gpr, Addr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_d_imm(Self, Fpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_d_reg_lsl3(Self, Fpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_post(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_pre(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_q_imm(Self, VReg, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_reg_lsl3(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_w_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_w_post(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldr_w_reg_lsl2(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldrb_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldrb_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldrh_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldrsw_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldrsw_reg_lsl2(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ldur(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ldur_w(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::lsl_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::lsl_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::lsl_w_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::lsr_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::lsr_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::lsr_w_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::madd(Self, Gpr, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::mov(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::mov_imm64(Self, Gpr, Int64) -> Unit raise @asm.AsmError
+pub fn Emitter::mov_w(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::movk(Self, Gpr, UInt32, hw? : Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::movn(Self, Gpr, UInt32, hw? : Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::movz(Self, Gpr, UInt32, hw? : Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::msub(Self, Gpr, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::mul(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::mul_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::mvn_reg(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::neg(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::negs(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::new(capacity? : Int32) -> Self
+pub fn Emitter::new_label(Self) -> @asm.Label
+pub fn Emitter::nop(Self) -> Unit
+pub fn Emitter::orr_16b(Self, VReg, VReg, VReg) -> Unit
+pub fn Emitter::orr_imm(Self, Gpr, Gpr, UInt64) -> Unit raise @asm.AsmError
+pub fn Emitter::orr_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::orr_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::pos(Self) -> Int32
+pub fn Emitter::rbit(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ret(Self, rn? : Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::rev(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ror_w_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::sbfx(Self, Gpr, Gpr, Int32, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::sbfx_w(Self, Gpr, Gpr, Int32, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::scvtf_x_to_d(Self, Fpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::sdiv(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::smulh(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::stlr(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::stlxr(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::stp(Self, Gpr, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::stp_d(Self, Fpr, Fpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::stp_d_pre(Self, Fpr, Fpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::stp_pre(Self, Gpr, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_addr(Self, Width, Gpr, Addr) -> Unit raise @asm.AsmError
+pub fn Emitter::str_d_imm(Self, Fpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_d_reg_lsl3(Self, Fpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::str_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_post(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_pre(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_q_imm(Self, VReg, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_reg_lsl3(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::str_w_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::str_w_reg_lsl2(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::strb_imm(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::strb_reg(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::stur(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::stur_w(Self, Gpr, Gpr, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::sub(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::sub_imm(Self, Gpr, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::sub_shifted(Self, Gpr, Gpr, Gpr, Shift, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::sub_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::subs(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::subs_imm(Self, Gpr, Gpr, Int32, shift12? : Bool) -> Unit raise @asm.AsmError
+pub fn Emitter::subs_w(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::tbnz(Self, Gpr, Int32, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::tbz(Self, Gpr, Int32, @asm.Label) -> Unit raise @asm.AsmError
+pub fn Emitter::tst_reg(Self, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::ubfx(Self, Gpr, Gpr, Int32, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::ubfx_w(Self, Gpr, Gpr, Int32, Int32) -> Unit raise @asm.AsmError
+pub fn Emitter::udiv(Self, Gpr, Gpr, Gpr) -> Unit raise @asm.AsmError
+pub fn Emitter::umov_d(Self, Gpr, VReg, Int32) -> Unit raise @asm.AsmError
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct Fpr {
+  index : UInt32
+}
+pub fn Fpr::code(Self) -> UInt32
+pub fn Fpr::d(Int32) -> Self
+pub fn Fpr::name(Self) -> String
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct Gpr {
+  index : UInt32
+}
+pub fn Gpr::code(Self) -> UInt32
+pub fn Gpr::is_sp(Self) -> Bool
+pub fn Gpr::is_xzr(Self) -> Bool
+pub fn Gpr::name(Self) -> String
+pub fn Gpr::wname(Self) -> String
+pub fn Gpr::x(Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Shift {
+  Lsl
+  Lsr
+  Asr
+}
+pub fn Shift::code(Self) -> UInt32
+pub fn Shift::name(Self) -> String
+
+type TextEmitter
+pub fn TextEmitter::add(Self, Gpr, Gpr, Gpr, shift? : Shift, amt? : Int32) -> Unit
+pub fn TextEmitter::add_imm(Self, Gpr, Gpr, Int32) -> Unit
+pub fn TextEmitter::add_lo12(Self, Gpr, Gpr, String) -> Unit
+pub fn TextEmitter::adds(Self, Gpr, Gpr, Gpr) -> Unit
+pub fn TextEmitter::adrp(Self, Gpr, String) -> Unit
+pub fn TextEmitter::align(Self, Int32) -> Unit
+pub fn TextEmitter::and_imm(Self, Gpr, Gpr, UInt64) -> Unit
+pub fn TextEmitter::b(Self, String) -> Unit
+pub fn TextEmitter::b_cond(Self, Cond, String) -> Unit
+pub fn TextEmitter::bl_sym(Self, String) -> Unit
+pub fn TextEmitter::br(Self, Gpr) -> Unit
+pub fn TextEmitter::cbnz(Self, Gpr, String) -> Unit
+pub fn TextEmitter::cbz(Self, Gpr, String) -> Unit
+pub fn TextEmitter::cmp(Self, Gpr, Gpr) -> Unit
+pub fn TextEmitter::comment(Self, String) -> Unit
+pub fn TextEmitter::cset(Self, Gpr, Cond) -> Unit
+pub fn TextEmitter::eor(Self, Gpr, Gpr, Gpr) -> Unit
+pub fn TextEmitter::fadd(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn TextEmitter::fcmp(Self, Fpr, Fpr) -> Unit
+pub fn TextEmitter::fdiv(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn TextEmitter::finish(Self) -> String
+pub fn TextEmitter::fmov_d_to_x(Self, Gpr, Fpr) -> Unit
+pub fn TextEmitter::fmov_x_to_d(Self, Fpr, Gpr) -> Unit
+pub fn TextEmitter::fmul(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn TextEmitter::fsub(Self, Fpr, Fpr, Fpr) -> Unit
+pub fn TextEmitter::globl_fn(Self, String) -> Unit
+pub fn TextEmitter::label(Self, String) -> Unit
+pub fn TextEmitter::ldp(Self, Gpr, Gpr, Addr) -> Unit
+pub fn TextEmitter::ldr(Self, Width, Gpr, Addr) -> Unit
+pub fn TextEmitter::ldrsw(Self, Gpr, Addr) -> Unit
+pub fn TextEmitter::macro_begin(Self, String) -> Unit
+pub fn TextEmitter::macro_end(Self) -> Unit
+pub fn TextEmitter::mov(Self, Gpr, Gpr) -> Unit
+pub fn TextEmitter::movk(Self, Gpr, UInt32, lsl? : Int32) -> Unit
+pub fn TextEmitter::movz(Self, Gpr, UInt32, lsl? : Int32) -> Unit
+pub fn TextEmitter::new() -> Self
+pub fn TextEmitter::orr(Self, Gpr, Gpr, Gpr) -> Unit
+pub fn TextEmitter::raw(Self, String) -> Unit
+pub fn TextEmitter::rel32_table(Self, String, Array[String], pad_to? : Int32, pad_label? : String) -> Unit
+pub fn TextEmitter::ret(Self) -> Unit
+pub fn TextEmitter::rodata_section(Self) -> Unit
+pub fn TextEmitter::sbfx(Self, Gpr, Gpr, Int32, Int32) -> Unit
+pub fn TextEmitter::stp(Self, Gpr, Gpr, Addr) -> Unit
+pub fn TextEmitter::str(Self, Width, Gpr, Addr) -> Unit
+pub fn TextEmitter::sub_imm(Self, Gpr, Gpr, Int32) -> Unit
+pub fn TextEmitter::subs(Self, Gpr, Gpr, Gpr) -> Unit
+pub fn TextEmitter::text_section(Self) -> Unit
+pub fn TextEmitter::ubfx(Self, Gpr, Gpr, Int32, Int32) -> Unit
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct VReg {
+  index : UInt32
+}
+pub fn VReg::b16name(Self) -> String
+pub fn VReg::code(Self) -> UInt32
+pub fn VReg::d2name(Self) -> String
+pub fn VReg::qname(Self) -> String
+pub fn VReg::v(Int32) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum Width {
+  W32
+  W64
+}
+
+// Type aliases
+
+// Traits

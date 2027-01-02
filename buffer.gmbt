@@ -1,0 +1,158 @@
+///|
+/// Growable little-endian machine-code byte buffer.
+struct CodeBuf {
+  bytes : Array[Byte]
+}
+
+///|
+pub fn CodeBuf::new(capacity~ : Int32 = 256) -> CodeBuf {
+  { bytes: Array(capacity~), }
+}
+
+///|
+pub fn CodeBuf::pos(self : CodeBuf) -> Int32 {
+  self.bytes.length()
+}
+
+///|
+pub fn CodeBuf::length(self : CodeBuf) -> Int32 {
+  self.bytes.length()
+}
+
+///|
+pub fn CodeBuf::clear(self : CodeBuf) -> Unit {
+  self.bytes.clear()
+}
+
+///|
+pub fn CodeBuf::emit_u8(self : CodeBuf, v : Byte) -> Unit {
+  self.bytes.push(v)
+}
+
+///|
+// Compile-time width-validated unrolled little-endian emit/patch/get codecs.
+const CodeBufLeCodecs = @isa_gen.le_codec! {
+  u16: 2, UInt32, emit+patch+get;
+  u32: 4, UInt32, emit+patch+get;
+  u64: 8, UInt64, emit+patch+get;
+}
+
+///|
+pub fn CodeBuf::emit_i32_le(self : CodeBuf, v : Int32) -> Unit {
+  self.emit_u32_le(v.reinterpret_as_uint())
+}
+
+///|
+pub fn CodeBuf::emit_bytes(self : CodeBuf, data : Bytes) -> Unit {
+  for i in 0..<data.length() {
+    self.bytes.push(data[i])
+  }
+}
+
+///|
+pub fn CodeBuf::patch_u8(self : CodeBuf, offset : Int32, v : Byte) -> Unit {
+  self.bytes[offset] = v
+}
+
+///|
+pub fn CodeBuf::get_u8(self : CodeBuf, offset : Int32) -> Byte {
+  self.bytes[offset]
+}
+
+///|
+/// Aligns the buffer position up to a power-of-two `align` byte boundary using
+/// repeated `pad` bytes (e.g. `0x90` on x86-64).
+pub fn CodeBuf::align_to(self : CodeBuf, align : Int32, pad : Byte) -> Unit {
+  if align <= 1 {
+    return
+  }
+  let rem = self.bytes.length() % align
+  if rem != 0 {
+    let needed = align - rem
+    for _ in 0..<needed {
+      self.bytes.push(pad)
+    }
+  }
+}
+
+///|
+/// Aligns the buffer position up to a power-of-two `align` byte boundary using
+/// repeated 4-byte little-endian `pad_word` instructions (e.g. AArch64 `NOP`),
+/// zero-padding first if the buffer is not yet 4-byte aligned.
+pub fn CodeBuf::align_u32_le(
+  self : CodeBuf,
+  align : Int32,
+  pad_word : UInt32,
+) -> Unit {
+  if align <= 1 {
+    return
+  }
+  while self.bytes.length() % align != 0 {
+    let rem = align - self.bytes.length() % align
+    if (self.bytes.length() & 3) != 0 || rem < 4 {
+      self.bytes.push(0)
+    } else {
+      self.emit_u32_le(pad_word)
+    }
+  }
+}
+
+///|
+pub fn CodeBuf::to_bytes(self : CodeBuf) -> Bytes {
+  Bytes::from_array(self.bytes)
+}
+
+///|
+pub fn CodeBuf::to_fixed_array(self : CodeBuf) -> FixedArray[Byte] {
+  FixedArray::from_array(self.bytes)
+}
+
+// Ambient CodeBuf emitter context (`using (buf : CodeBuf)`)
+
+///|
+/// Returns the current write offset of the ambient `CodeBuf`.
+pub fn buf_pos() using (buf : CodeBuf) -> Int32 {
+  buf.pos()
+}
+
+///|
+/// Appends one byte to the ambient `CodeBuf`.
+pub fn emit_u8(v : Byte) using (buf : CodeBuf) -> Unit {
+  buf.emit_u8(v)
+}
+
+///|
+/// Appends a 16-bit little-endian value to the ambient `CodeBuf`.
+pub fn emit_u16_le(v : UInt32) using (buf : CodeBuf) -> Unit {
+  buf.emit_u16_le(v)
+}
+
+///|
+/// Appends a 32-bit little-endian word to the ambient `CodeBuf`.
+pub fn emit_u32_le(v : UInt32) using (buf : CodeBuf) -> Unit {
+  buf.emit_u32_le(v)
+}
+
+///|
+/// Appends a 64-bit little-endian doubleword to the ambient `CodeBuf`.
+pub fn emit_u64_le(v : UInt64) using (buf : CodeBuf) -> Unit {
+  buf.emit_u64_le(v)
+}
+
+///|
+/// Appends a signed 32-bit little-endian immediate to the ambient `CodeBuf`.
+pub fn emit_i32_le(v : Int32) using (buf : CodeBuf) -> Unit {
+  buf.emit_i32_le(v)
+}
+
+///|
+/// Appends a raw byte slice to the ambient `CodeBuf`.
+pub fn emit_bytes(data : Bytes) using (buf : CodeBuf) -> Unit {
+  buf.emit_bytes(data)
+}
+
+///|
+/// Pads the ambient `CodeBuf` up to `align` bytes using `pad`.
+pub fn align_buf(align : Int32, pad : Byte) using (buf : CodeBuf) -> Unit {
+  buf.align_to(align, pad)
+}

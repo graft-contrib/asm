@@ -1,0 +1,319 @@
+///|
+fn run_decl(
+  f : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail,
+  name : String,
+  raw_body : String,
+) -> Result[String, String] {
+  let ctx = @elab.DeclCtx::mock(pkg_name="test/pkg")
+  let span = @elab.Span::new(Empty, 0, raw_body.length())
+  let site = @elab.DeclSite::ConstExpr(
+    macro_alias="isa_gen",
+    name~,
+    const_name="_",
+    is_pub=false,
+    delim="{",
+    args=[],
+    raw_body~,
+    span~,
+  )
+  try {
+    match f(ctx, site) {
+      Items(items~, ..) => Ok(items.render_debug())
+      Replace(q) => Ok(q.render_debug())
+    }
+  } catch {
+    @elab.ElabFail::Failed(d) => Err(d.message)
+    @elab.ElabFail::Postponed(_, _, _, reason) => Err("postponed: \{reason}")
+    @elab.ElabFail::PostponedType(_, _, reason) =>
+      Err("postponed type: \{reason}")
+    @elab.ElabFail::PostponedMeta(_, _, _, _, reason) =>
+      Err("postponed meta: \{reason}")
+    @elab.ElabFail::StaleHandle(msg) => Err("stale: \{msg}")
+  }
+}
+
+///|
+test "a64_table rejects overlapping opcode and operand bitfields" {
+  let resp = run_decl(
+    elab_a64_table,
+    "a64_table",
+    "gpr3_x: bad_add, add, 0x8B01_0000;",
+  )
+  guard resp is Err(msg) else { fail("expected Err") }
+  assert_true(msg.contains("overlaps operand bits"))
+  assert_true(msg.contains("0x0001_0000U"))
+}
+
+///|
+test "a64_table rejects duplicate method names and exact or partial-mask disasm collisions" {
+  let cases : Array[#(body : String, want_err : String)] = [
+    #(
+      body = "gpr3_x: adds, adds, 0xAB00_0000;\ngpr3_x: adds, adds, 0xEB00_0000;",
+      want_err = "duplicate Emitter method",
+    ),
+    #(
+      body = "gpr3_x: adds, adds, 0xAB00_0000;\ngpr3_x: adds2, adds, 0xAB00_0000;",
+      want_err = "disasm collision",
+    ),
+    #(
+      body = "fpr_from_gpr: fmov_a, fmov, 0x9E67_0000, fmov_a;\nfpr_from_gpr: fmov_b, fmov, 0x9E67_0000, fmov_b;",
+      want_err = "disasm collision",
+    ),
+    #(
+      body = "gpr_from_fpr: fcvtzs_a, fcvtzs, 0x9E78_0000, fcvtzs_a;\ngpr_from_fpr: fcvtzs_b, fcvtzs, 0x9E78_0000, fcvtzs_b;",
+      want_err = "disasm collision",
+    ),
+    #(
+      body = "gpr3_x: loose_op, loose, 0xDAC0_1000;\ngpr2_x: tight_op, tight, 0xDAC1_1000;",
+      want_err = "disasm collision",
+    ),
+  ]
+  for c in cases {
+    let #(body~, want_err~) = c
+    let resp = run_decl(elab_a64_table, "a64_table", body)
+    guard resp is Err(msg) else { fail("expected Err") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+}
+
+///|
+test "x64_table validates ModRM /ext range, SSE prefixes, and byte bounds" {
+  let cases : Array[#(body : String, want_err : String)] = [
+    #(body = "alu64_ri: bad, 8;", want_err = "out of range 0..=7"),
+    #(body = "sse_rr: bad_sse, 0x99, 0x58;", want_err = "invalid SSE prefix"),
+    #(body = "alu64_rr: bad_op, 0x1FF;", want_err = "invalid opcode byte"),
+  ]
+  for c in cases {
+    let #(body~, want_err~) = c
+    let resp = run_decl(elab_x64_table, "x64_table", body)
+    guard resp is Err(msg) else { fail("expected Err") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+}
+
+///|
+test "fixup_patchers rejects clear_mask overlapping patched bitfield" {
+  let resp = run_decl(
+    elab_fixup_patchers,
+    "fixup_patchers",
+    "patch_bad: 19, 5, 0xFFFF_001F;",
+  )
+  guard resp is Err(msg) else { fail("expected Err") }
+  assert_true(msg.contains("overlaps field mask"))
+}
+
+///|
+test "enum_table rejects out-of-width codes, missing invert partners, and unknown flags" {
+  let cases : Array[#(body : String, want_err : String)] = [
+    #(
+      body = "header: Bad, 2, pub_name;\nA: 0, a;\nB: 4, b;",
+      want_err = "exceeds 2-bit max",
+    ),
+    #(
+      body = "header: BadInv, 2, invert;\nA: 0, a;",
+      want_err = "requires partner code 1",
+    ),
+    #(
+      body = "header: BadFlag, 2, pub_name+bogus;\nA: 0, a;",
+      want_err = "unknown flag 'bogus'",
+    ),
+  ]
+  for c in cases {
+    let #(body~, want_err~) = c
+    let resp = run_decl(elab_enum_table, "enum_table", body)
+    guard resp is Err(msg) else { fail("expected Err") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+}
+
+///|
+test "le_codec validates widths, flags, and emits unrolled LE methods" {
+  let ok = run_decl(
+    elab_le_codec,
+    "le_codec",
+    "u16: 2, UInt32, emit+get;\nu64: 8, UInt64, emit;",
+  )
+  guard ok is Ok(code) else { fail("expected Ok") }
+  assert_true(code.contains("pub fn CodeBuf::emit_u16_le"))
+  assert_true(code.contains("pub fn CodeBuf::get_u16_le"))
+  assert_true(code.contains("pub fn CodeBuf::emit_u64_le"))
+  let cases : Array[#(body : String, want_err : String)] = [
+    #(body = "u24: 3, UInt32, emit;", want_err = "invalid byte width"),
+    #(body = "u64: 8, UInt32, emit;", want_err = "requires UInt64"),
+    #(body = "u16: 2, UInt32, emit+bogus;", want_err = "unknown flag 'bogus'"),
+  ]
+  for c in cases {
+    let #(body~, want_err~) = c
+    let resp = run_decl(elab_le_codec, "le_codec", body)
+    guard resp is Err(msg) else { fail("expected Err") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+}
+
+///|
+test "reloc_table validates ISA, patch width, mode, and duplicate symbols" {
+  let ok = run_decl(
+    elab_reloc_table,
+    "reloc_table",
+    "Arm64Call26: aarch64, 4, pcrel, R_AARCH64_CALL26;\nAbs64: any, 8, abs, R_ABS64;",
+  )
+  guard ok is Ok(code) else { fail("expected Ok") }
+  assert_true(code.contains("pub(all) enum RelocKind"))
+  assert_true(code.contains("pub fn RelocKind::patch_bytes"))
+  assert_true(code.contains("pub fn RelocKind::is_pc_relative"))
+  let bad_isa = run_decl(
+    elab_reloc_table,
+    "reloc_table",
+    "Foo: mips, 4, pcrel, R_MIPS;",
+  )
+  guard bad_isa is Err(isa_err) else { fail("expected Err") }
+  assert_true(isa_err.contains("invalid ISA"))
+  let dup_elf = run_decl(
+    elab_reloc_table,
+    "reloc_table",
+    "A: aarch64, 4, pcrel, R_DUP;\nB: x86_64, 4, pcrel, R_DUP;",
+  )
+  guard dup_elf is Err(dup_err) else { fail("expected Err") }
+  assert_true(dup_err.contains("duplicate relocation symbol"))
+}
+
+///|
+test "bitfield_codec validates disjoint bit ranges, single-field return, and emits pack/unpack" {
+  let ok = run_decl(
+    elab_bitfield_codec,
+    "bitfield_codec",
+    "header: fp8, 8;\nsign: 7..7;\nb: 6..6;\ncd: 5..4;\nmant: 3..0;",
+  )
+  guard ok is Ok(code) else { fail("expected Ok") }
+  assert_true(code.contains("fn pack_fp8"))
+  assert_true(code.contains("fn unpack_fp8"))
+  let one = run_decl(
+    elab_bitfield_codec,
+    "bitfield_codec",
+    "header: tag, 8;\nlo: 3..0;",
+  )
+  guard one is Ok(one_code) else { fail("expected Ok") }
+  assert_true(one_code.contains("fn unpack_tag(bits : UInt32) -> UInt32"))
+  assert_true(!one_code.contains("-> (UInt32)"))
+  let overlap = run_decl(
+    elab_bitfield_codec,
+    "bitfield_codec",
+    "header: bad, 8;\na: 7..4;\nb: 5..2;",
+  )
+  guard overlap is Err(ov_err) else { fail("expected Err") }
+  assert_true(ov_err.contains("overlaps earlier fields"))
+  let oob = run_decl(
+    elab_bitfield_codec,
+    "bitfield_codec",
+    "header: bad2, 8;\na: 8..4;",
+  )
+  guard oob is Err(oob_err) else { fail("expected Err") }
+  assert_true(oob_err.contains("out of bounds"))
+}
+
+///|
+test "x64_table rejects opcode and ModRM ext collisions across 64-bit, 32-bit, and SSE tables" {
+  let cases : Array[#(body : String, want_err : String)] = [
+    #(
+      body = "alu64_rr: add_rr, 0x01;\nalu64_rr: add2_rr, 0x01;",
+      want_err = "collision",
+    ),
+    #(
+      body = "alu32_rr: add32_rr, 0x01;\nalu32_rr: add32_dup, 0x01;",
+      want_err = "alu32_rr opcode 0x01 collision",
+    ),
+    #(
+      body = "alu32_ri: and32_ri, 4;\nalu32_ri: and32_dup, 4;",
+      want_err = "alu32_ri /ext 4 collision",
+    ),
+    #(
+      body = "sse_rr: addsd, 0xF2, 0x58;\nsse_rr: addsd2, 0xF2, 0x58;",
+      want_err = "collision",
+    ),
+  ]
+  for c in cases {
+    let #(body~, want_err~) = c
+    let resp = run_decl(elab_x64_table, "x64_table", body)
+    guard resp is Err(msg) else { fail("expected Err") }
+    assert_true(msg.contains(want_err), msg="got: \{msg}")
+  }
+}
+
+///|
+test "quasiquote generators emit valid declarations for all table macros" {
+  let gprs = run_decl(elab_a64_gpr_consts, "a64_gpr_consts", "2")
+  guard gprs is Ok(gprs_code) else { fail("expected Ok") }
+  assert_true(gprs_code.contains("pub let x0 : Gpr = { index: 0U, }"))
+  assert_true(gprs_code.contains("pub let xzr : Gpr = { index: 31U, }"))
+  assert_true(gprs_code.contains("pub let sp : Gpr = { index: 32U, }"))
+
+  let en = run_decl(
+    elab_enum_table,
+    "enum_table",
+    "header: Cond, 1, from_code+invert+pub_name+priv_cond_name+hash;\nEq: 0, eq;\nNe: 1, ne;",
+  )
+  guard en is Ok(en_code) else { fail("expected Ok") }
+  assert_true(en_code.contains("#derive(Debug, Eq, Hash)"))
+  assert_true(en_code.contains("pub(all) enum Cond"))
+  assert_true(en_code.contains("pub fn Cond::invert(self : Cond) -> Cond"))
+  assert_true(en_code.contains("fn cond_name(cc : Int32) -> String"))
+
+  let fp = run_decl(
+    elab_fixup_patchers,
+    "fixup_patchers",
+    "patch_b26: 26, 0, 0xFC00_0000;",
+  )
+  guard fp is Ok(fp_code) else { fail("expected Ok") }
+  assert_true(
+    fp_code.contains(
+      "fn patch_b26(buf : CodeBuf, offset : Int32, target : Int32) -> Unit raise AsmError",
+    ),
+  )
+
+  let a64 = run_decl(
+    elab_a64_table,
+    "a64_table",
+    "gpr3_x: add, add, 0x8B00_0000;\nneon3_16b: add_16b, add, 0x4E20_8400;",
+  )
+  guard a64 is Ok(a64_code) else { fail("expected Ok") }
+  assert_true(a64_code.contains("pub fn Emitter::add("))
+  assert_true(a64_code.contains("raise @asm.AsmError"))
+  assert_true(a64_code.contains("fn disasm_table_word("))
+
+  let a64_txt = run_decl(
+    elab_a64_text_table,
+    "a64_text_table",
+    "gpr3: add, add;\ngpr2_imm: add_imm, add;",
+  )
+  guard a64_txt is Ok(a64_txt_code) else { fail("expected Ok") }
+  assert_true(a64_txt_code.contains("pub fn TextEmitter::add("))
+  assert_true(a64_txt_code.contains("rd.name()"))
+
+  let x64_gprs = run_decl(
+    elab_x64_gpr_table,
+    "x64_gpr_table",
+    "0: rax, eax, al;\n1: rcx, ecx, cl;\n2: rdx, edx, dl;\n3: rbx, ebx, bl;\n4: rsp, esp, spl;\n5: rbp, ebp, bpl;\n6: rsi, esi, sil;\n7: rdi, edi, dil;\n8: r8, r8d, r8b;\n9: r9, r9d, r9b;\n10: r10, r10d, r10b;\n11: r11, r11d, r11b;\n12: r12, r12d, r12b;\n13: r13, r13d, r13b;\n14: r14, r14d, r14b;\n15: r15, r15d, r15b;",
+  )
+  guard x64_gprs is Ok(x64_gprs_code) else { fail("expected Ok") }
+  assert_true(x64_gprs_code.contains("pub fn Gpr::name(self : Gpr) -> String"))
+  assert_true(x64_gprs_code.contains("pub let rax : Gpr = { index: 0U, }"))
+
+  let x64 = run_decl(
+    elab_x64_table,
+    "x64_table",
+    "alu64_rr: add_rr, 0x01;\nsse_rr: addsd, 0xF2, 0x58;\nfixed_bytes: ret, 0xC3;",
+  )
+  guard x64 is Ok(x64_code) else { fail("expected Ok") }
+  assert_true(x64_code.contains("pub fn Emitter::add_rr("))
+  assert_true(x64_code.contains("fn disasm_x64_alu_rr(op : Int32) -> String?"))
+  assert_true(x64_code.contains("fn disasm_x64_sse_rr("))
+
+  let x64_txt = run_decl(
+    elab_x64_text_table,
+    "x64_text_table",
+    "gpr1: push, pushq;\ngpr2: add, addq;",
+  )
+  guard x64_txt is Ok(x64_txt_code) else { fail("expected Ok") }
+  assert_true(x64_txt_code.contains("pub fn TextEmitter::push("))
+  assert_true(x64_txt_code.contains("pub fn TextEmitter::add("))
+}

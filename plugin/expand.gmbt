@@ -1,0 +1,29 @@
+///|
+/// Compile-time AArch64 inline-assembly tag elaborator (`@asm.a64$|...`).
+///
+/// Parses multiline AArch64 mnemonics, registers, immediates, memory operands,
+/// and local labels at compile time, elaborating spliced host expressions via
+/// `TermCtx::elab_expr` into pre-elaborated `ExprId`s and emitting spanned
+/// `@elab.Diag` errors on invalid registers, width mismatches, `sp`/`xzr`
+/// misuse, immediate range violations, or undefined/duplicate labels.
+#graft.term_elab("a64")
+pub fn elab_a64(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_a64_tag(ctx, site)
+}
+
+///|
+/// Compile-time x86-64 Intel-syntax inline-assembly tag elaborator (`@asm.x64$|...`).
+///
+/// Parses multiline x86-64 mnemonics, GPR/XMM registers, SIB memory operands,
+/// immediates, and local labels at compile time, elaborating spliced host
+/// expressions via `TermCtx::elab_expr` into pre-elaborated `ExprId`s.
+#graft.term_elab("x64")
+pub fn elab_x64(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  expand_x64_tag(ctx, site)
+}

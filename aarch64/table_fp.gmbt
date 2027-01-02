@@ -1,0 +1,34 @@
+///|
+// Declarative single-source AArch64 scalar FP and NEON SIMD ISA encoder &
+// disassembler table. Every opcode is statically validated against its operand
+// bitmask at compile time by `asm/internal/macros` (`@isa_gen.a64_table!`).
+const A64IsaFpTable = @isa_gen.a64_table! {
+  disasm_fn: disasm_table_fp_word;
+
+  // Scalar Double FP ALU & Conversions
+  fpr3: fadd, fadd, 0x1E60_2800;
+  fpr3: fsub, fsub, 0x1E60_3800;
+  fpr3: fmul, fmul, 0x1E60_0800;
+  fpr3: fdiv, fdiv, 0x1E60_1800;
+  fpr4: fmadd, fmadd, 0x1F40_0000;
+  fpr4: fmsub, fmsub, 0x1F40_8000;
+  fpr2: fmov_d, fmov, 0x1E60_4000;
+  fpr2: fabs, fabs, 0x1E60_C000;
+  fpr2: fneg, fneg, 0x1E61_4000;
+  fpr2: fsqrt, fsqrt, 0x1E61_C000;
+  fpr2: frintn, frintn, 0x1E64_4000;
+  fpr2: frintp, frintp, 0x1E64_C000;
+  fpr2: frintm, frintm, 0x1E65_4000;
+  fpr_from_gpr: fmov_x_to_d, fmov, 0x9E67_0000;
+  fpr_from_gpr: scvtf_x_to_d, scvtf, 0x9E62_0000, scvtf;
+  gpr_from_fpr: fmov_d_to_x, fmov, 0x9E66_0000;
+  gpr_from_fpr: fcvtzs_d_to_x, fcvtzs, 0x9E78_0000, fcvtzs;
+
+  // NEON 128-bit 16B SIMD
+  neon3_16b: cmeq_16b, cmeq, 0x6E20_8C00;
+  neon3_16b: cmhi_16b, cmhi, 0x6E20_3400;
+  neon3_16b: and_16b, and, 0x4E20_1C00;
+  neon3_16b: orr_16b, orr, 0x4EA0_1C00;
+  neon3_16b: eor_16b, eor, 0x6E20_1C00;
+  neon3_16b: add_16b, add, 0x4E20_8400;
+}

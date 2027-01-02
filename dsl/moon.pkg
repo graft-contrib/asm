@@ -1,0 +1,14 @@
+import {
+  "graft-contrib/asm",
+  "graft-contrib/asm/aarch64",
+  "graft-contrib/asm/x86_64",
+}
+
+import {
+  "graft-contrib/asm/aarch64",
+  "graft-contrib/asm/x86_64",
+} for "test"
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

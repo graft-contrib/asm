@@ -1,0 +1,968 @@
+///|
+/// Zero-sized AArch64 (A64) ISA phantom tag.
+#derive(Eq, Debug)
+pub(all) struct A64 {}
+
+///|
+/// Zero-sized x86-64 ISA phantom tag.
+#derive(Eq, Debug)
+pub(all) struct X64 {}
+
+///|
+/// Canonical ISA aliases matching full architecture names.
+pub type Aarch64 = A64
+
+///|
+pub type X86_64 = X64
+
+///|
+/// Zero-sized integer general-purpose register-class phantom tag.
+#derive(Eq, Debug)
+pub(all) struct GprClass {}
+
+///|
+/// Zero-sized floating-point / scalar-SIMD register-class phantom tag.
+#derive(Eq, Debug)
+pub(all) struct FpClass {}
+
+///|
+/// Short register-class aliases (`Gpr`, `Fp`).
+pub type Gpr = GprClass
+
+///|
+pub type Fp = FpClass
+
+///|
+/// Zero-sized 8-bit operand width phantom tag.
+#derive(Eq, Debug)
+pub(all) struct W8 {}
+
+///|
+/// Zero-sized 16-bit operand width phantom tag.
+#derive(Eq, Debug)
+pub(all) struct W16 {}
+
+///|
+/// Zero-sized 32-bit operand width phantom tag.
+#derive(Eq, Debug)
+pub(all) struct W32 {}
+
+///|
+/// Zero-sized 64-bit operand width phantom tag.
+#derive(Eq, Debug)
+pub(all) struct W64 {}
+
+///|
+/// Compile-time Match Type mapping `const N` bit widths (`8`, `16`, `32`, `64`)
+/// to their phantom width tag (`W8`, `W16`, `W32`, `W64`).
+pub type WidthFromBits[const N : Int] = match N {
+  8 => W8
+  16 => W16
+  32 => W32
+  64 => W64
+  _ => CompileError["asm/dsl: operand bit width must be 8, 16, 32, or 64"]
+}
+
+///|
+/// Compile-time Match Type mapping width tag `W` to its bit count (`8`, `16`, `32`, or `64`).
+pub type WidthBits[W] = match W {
+  W8 => 8
+  W16 => 16
+  W32 => 32
+  W64 => 64
+  Other => CompileError["asm/dsl: expected W8, W16, W32, or W64 width tag, got ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping width tag `W` to its byte width (`1`, `2`, `4`, or `8`).
+pub type WidthBytes[W] = match W {
+  W8 => 1
+  W16 => 2
+  W32 => 4
+  W64 => 8
+  Other => CompileError["asm/dsl: expected W8, W16, W32, or W64 width tag, got ", Other]
+}
+
+///|
+/// Compile-time Match Type validating `(ISA, width)` pairs for integer ALU ops.
+/// Rejects 8/16-bit ALU widths on AArch64 at compile time with `CompileError`.
+pub type AluWidthBits[I, W] = match (I, W) {
+  (A64, W32) => 32
+  (A64, W64) => 64
+  (X64, W8) => 8
+  (X64, W16) => 16
+  (X64, W32) => 32
+  (X64, W64) => 64
+  (
+    A64,
+    Other,
+  ) => CompileError["asm/dsl: AArch64 ALU supports only W32 or W64, got ", Other]
+  (
+    I2,
+    W2,
+  ) => CompileError["asm/dsl: unsupported (ISA, width) pair: ", I2, " / ", W2]
+}
+
+///|
+/// Compile-time Match Type validating a register-class phantom tag (`GprClass` or `FpClass`).
+pub type RegClassTag[C] = match C {
+  GprClass => 0
+  FpClass => 1
+  Other => CompileError["asm/dsl: expected Gpr or Fp register class, got ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping an ISA tag (`A64` / `X64`) to its emitter.
+pub type IsaEmitter[I] = match I {
+  A64 => @aarch64.Emitter
+  X64 => @x86_64.Emitter
+  Other => CompileError["asm/dsl: unsupported ISA tag ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping an ISA tag to its native GPR handle.
+pub type IsaGpr[I] = match I {
+  A64 => @aarch64.Gpr
+  X64 => @x86_64.Gpr
+  Other => CompileError["asm/dsl: unsupported ISA tag ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping an ISA tag to its native FP register handle.
+pub type IsaFp[I] = match I {
+  A64 => @aarch64.Fpr
+  X64 => @x86_64.Xmm
+  Other => CompileError["asm/dsl: unsupported ISA tag ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping an ISA tag to its native encoded instruction word/bytes.
+pub type IsaInst[I] = match I {
+  A64 => UInt32
+  X64 => Bytes
+  Other => CompileError["asm/dsl: unsupported ISA tag ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping an ISA tag to its native condition code.
+pub type IsaCond[I] = match I {
+  A64 => @aarch64.Cond
+  X64 => @x86_64.Cond
+  Other => CompileError["asm/dsl: unsupported ISA tag ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping an ISA tag to its memory addressing mode.
+pub type IsaMem[I] = match I {
+  A64 => @aarch64.Addr
+  X64 => @x86_64.Mem
+  Other => CompileError["asm/dsl: unsupported ISA tag ", Other]
+}
+
+///|
+/// Portable integer comparison condition mapped to ISA-native `Cond`.
+#derive(Eq, Hash, Debug)
+pub(all) enum CmpCond {
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  Below
+  AboveEq
+}
+
+///|
+/// Outcome returned by ISA-polymorphic trait operations (zero `Result[T, SubError]`).
+#derive(Eq, Debug)
+pub(all) enum EmitOutcome[T] {
+  Done(T)
+  Fault(String)
+}
+
+///|
+/// Unwraps an `EmitOutcome` into a value or raises `@asm.InvalidOperand`.
+pub fn[T] unwrap_outcome(out : EmitOutcome[T]) -> T raise @asm.AsmError {
+  match out {
+    Done(v) => v
+    Fault(msg) => raise @asm.InvalidOperand(msg)
+  }
+}
+
+///|
+/// Associated-type ISA contract binding an architecture's emitter, register,
+/// FP register, encoded instruction representation, relocation, condition code,
+/// immediate, and memory operand types together at the type level.
+pub(open) trait Isa {
+  type Emitter
+  type Reg
+  type RawReg
+  type FpReg
+  type Inst
+  type Reloc
+  type Cond
+  type Imm
+  type MemAddr
+  fn isa_name(self : Self) -> String
+  fn new_emitter(self : Self, cap : Int32) -> Self::Emitter
+  fn emitter_pos(self : Self, e : Self::Emitter) -> Int32
+  fn emitter_new_label(self : Self, e : Self::Emitter) -> @asm.Label
+  fn emitter_bind(
+    self : Self,
+    e : Self::Emitter,
+    label : @asm.Label,
+  ) -> EmitOutcome[Unit]
+  fn emitter_finish(self : Self, e : Self::Emitter) -> EmitOutcome[Bytes]
+  fn emitter_relocs(self : Self, e : Self::Emitter) -> Array[Self::Reloc]
+  fn raw_reg(self : Self, idx : UInt32) -> Self::RawReg
+  fn typed_reg64(self : Self, idx : UInt32) -> Self::Reg
+  fn raw_fp_reg(self : Self, idx : UInt32) -> Self::FpReg
+  fn nop_inst(self : Self) -> Self::Inst
+  fn map_cond(self : Self, cond : CmpCond) -> Self::Cond
+  fn emit_mov64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    src : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_mov32(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    src : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_add64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    lhs : Self::RawReg,
+    rhs : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_add32(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    lhs : Self::RawReg,
+    rhs : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_sub64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    lhs : Self::RawReg,
+    rhs : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_sub32(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    lhs : Self::RawReg,
+    rhs : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_add_imm64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    src : Self::RawReg,
+    imm : Self::Imm,
+  ) -> EmitOutcome[Unit]
+  fn emit_mov_imm64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    imm : Int64,
+  ) -> EmitOutcome[Unit]
+  fn emit_cmp64(
+    self : Self,
+    e : Self::Emitter,
+    lhs : Self::RawReg,
+    rhs : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_cmp32(
+    self : Self,
+    e : Self::Emitter,
+    lhs : Self::RawReg,
+    rhs : Self::RawReg,
+  ) -> EmitOutcome[Unit]
+  fn emit_load64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::RawReg,
+    addr : Self::MemAddr,
+  ) -> EmitOutcome[Unit]
+  fn emit_store64(
+    self : Self,
+    e : Self::Emitter,
+    src : Self::RawReg,
+    addr : Self::MemAddr,
+  ) -> EmitOutcome[Unit]
+  fn emit_fadd64(
+    self : Self,
+    e : Self::Emitter,
+    dst : Self::FpReg,
+    lhs : Self::FpReg,
+    rhs : Self::FpReg,
+  ) -> Unit
+  fn emit_branch(self : Self, e : Self::Emitter, label : @asm.Label) -> Unit
+  fn emit_branch_cond(
+    self : Self,
+    e : Self::Emitter,
+    cond : Self::Cond,
+    label : @asm.Label,
+  ) -> Unit
+  fn emit_ret(self : Self, e : Self::Emitter) -> EmitOutcome[Unit]
+  fn emit_nop(self : Self, e : Self::Emitter) -> Unit
+  fn disasm(self : Self, code : Bytes) -> String
+}
+
+///|
+pub impl Isa for A64 {
+  type Emitter = @aarch64.Emitter
+  type Reg = Reg[A64, W64]
+  type RawReg = @aarch64.Gpr
+  type FpReg = @aarch64.Fpr
+  type Inst = UInt32
+  type Reloc = @asm.Reloc
+  type Cond = @aarch64.Cond
+  type Imm = Int32
+  type MemAddr = @aarch64.Addr
+
+  fn isa_name(self : A64) -> String {
+    ignore(self)
+    "aarch64"
+  }
+
+  fn new_emitter(self : A64, cap : Int32) -> @aarch64.Emitter {
+    ignore(self)
+    @aarch64.Emitter::new(capacity=cap)
+  }
+
+  fn emitter_pos(self : A64, e : @aarch64.Emitter) -> Int32 {
+    ignore(self)
+    e.pos()
+  }
+
+  fn emitter_new_label(self : A64, e : @aarch64.Emitter) -> @asm.Label {
+    ignore(self)
+    e.new_label()
+  }
+
+  fn emitter_bind(
+    self : A64,
+    e : @aarch64.Emitter,
+    label : @asm.Label,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.bind(label)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emitter_finish(self : A64, e : @aarch64.Emitter) -> EmitOutcome[Bytes] {
+    ignore(self)
+    try {
+      Done(e.finish())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emitter_relocs(self : A64, e : @aarch64.Emitter) -> Array[@asm.Reloc] {
+    ignore(self)
+    e.relocs.entries()
+  }
+
+  fn raw_reg(self : A64, idx : UInt32) -> @aarch64.Gpr {
+    ignore(self)
+    @aarch64.Gpr::x(idx.reinterpret_as_int())
+  }
+
+  fn typed_reg64(self : A64, idx : UInt32) -> Reg[A64, W64] {
+    ignore(self)
+    make_reg(idx)
+  }
+
+  fn raw_fp_reg(self : A64, idx : UInt32) -> @aarch64.Fpr {
+    ignore(self)
+    @aarch64.Fpr::d(idx.reinterpret_as_int())
+  }
+
+  fn nop_inst(self : A64) -> UInt32 {
+    ignore(self)
+    0xD503_201FU
+  }
+
+  fn map_cond(self : A64, c : CmpCond) -> @aarch64.Cond {
+    ignore(self)
+    match c {
+      Eq => @aarch64.Eq
+      Ne => @aarch64.Ne
+      Lt => @aarch64.Lt
+      Le => @aarch64.Le
+      Gt => @aarch64.Gt
+      Ge => @aarch64.Ge
+      Below => @aarch64.Lo
+      AboveEq => @aarch64.Hs
+    }
+  }
+
+  fn emit_mov64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    src : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.mov(dst, src)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_mov32(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    src : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.mov_w(dst, src)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_add64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    lhs : @aarch64.Gpr,
+    rhs : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.add(dst, lhs, rhs)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_add32(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    lhs : @aarch64.Gpr,
+    rhs : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.add_w(dst, lhs, rhs)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_sub64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    lhs : @aarch64.Gpr,
+    rhs : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.sub(dst, lhs, rhs)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_sub32(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    lhs : @aarch64.Gpr,
+    rhs : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.sub_w(dst, lhs, rhs)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_add_imm64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    src : @aarch64.Gpr,
+    imm : Int32,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      if imm >= 0 {
+        e.add_imm(dst, src, imm)
+      } else if imm > -4096 {
+        e.sub_imm(dst, src, -imm)
+      } else {
+        return Fault("add_imm64 immediate out of range")
+      }
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_mov_imm64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    imm : Int64,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.mov_imm64(dst, imm)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_cmp64(
+    self : A64,
+    e : @aarch64.Emitter,
+    lhs : @aarch64.Gpr,
+    rhs : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.cmp(lhs, rhs)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_cmp32(
+    self : A64,
+    e : @aarch64.Emitter,
+    lhs : @aarch64.Gpr,
+    rhs : @aarch64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.cmp_w(lhs, rhs)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_load64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Gpr,
+    addr : @aarch64.Addr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.ldr_addr(.W64, dst, addr)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_store64(
+    self : A64,
+    e : @aarch64.Emitter,
+    src : @aarch64.Gpr,
+    addr : @aarch64.Addr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.str_addr(.W64, src, addr)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_fadd64(
+    self : A64,
+    e : @aarch64.Emitter,
+    dst : @aarch64.Fpr,
+    lhs : @aarch64.Fpr,
+    rhs : @aarch64.Fpr,
+  ) -> Unit {
+    ignore(self)
+    e.fadd(dst, lhs, rhs)
+  }
+
+  fn emit_branch(self : A64, e : @aarch64.Emitter, label : @asm.Label) -> Unit {
+    ignore(self)
+    e.b(label)
+  }
+
+  fn emit_branch_cond(
+    self : A64,
+    e : @aarch64.Emitter,
+    cond : @aarch64.Cond,
+    label : @asm.Label,
+  ) -> Unit {
+    ignore(self)
+    e.b_cond(cond, label)
+  }
+
+  fn emit_ret(self : A64, e : @aarch64.Emitter) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.ret()
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_nop(self : A64, e : @aarch64.Emitter) -> Unit {
+    ignore(self)
+    e.nop()
+  }
+
+  fn disasm(self : A64, code : Bytes) -> String {
+    ignore(self)
+    @aarch64.disasm_bytes(code)
+  }
+}
+
+///|
+pub impl Isa for X64 {
+  type Emitter = @x86_64.Emitter
+  type Reg = Reg[X64, W64]
+  type RawReg = @x86_64.Gpr
+  type FpReg = @x86_64.Xmm
+  type Inst = Bytes
+  type Reloc = @asm.Reloc
+  type Cond = @x86_64.Cond
+  type Imm = Int32
+  type MemAddr = @x86_64.Mem
+
+  fn isa_name(self : X64) -> String {
+    ignore(self)
+    "x86_64"
+  }
+
+  fn new_emitter(self : X64, cap : Int32) -> @x86_64.Emitter {
+    ignore(self)
+    @x86_64.Emitter::new(capacity=cap)
+  }
+
+  fn emitter_pos(self : X64, e : @x86_64.Emitter) -> Int32 {
+    ignore(self)
+    e.pos()
+  }
+
+  fn emitter_new_label(self : X64, e : @x86_64.Emitter) -> @asm.Label {
+    ignore(self)
+    e.new_label()
+  }
+
+  fn emitter_bind(
+    self : X64,
+    e : @x86_64.Emitter,
+    label : @asm.Label,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.bind(label)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emitter_finish(self : X64, e : @x86_64.Emitter) -> EmitOutcome[Bytes] {
+    ignore(self)
+    try {
+      Done(e.finish())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emitter_relocs(self : X64, e : @x86_64.Emitter) -> Array[@asm.Reloc] {
+    ignore(self)
+    e.relocs.entries()
+  }
+
+  fn raw_reg(self : X64, idx : UInt32) -> @x86_64.Gpr {
+    ignore(self)
+    @x86_64.Gpr::from_index(idx.reinterpret_as_int())
+  }
+
+  fn typed_reg64(self : X64, idx : UInt32) -> Reg[X64, W64] {
+    ignore(self)
+    make_reg(idx)
+  }
+
+  fn raw_fp_reg(self : X64, idx : UInt32) -> @x86_64.Xmm {
+    ignore(self)
+    @x86_64.Xmm::from_index(idx.reinterpret_as_int())
+  }
+
+  fn nop_inst(self : X64) -> Bytes {
+    ignore(self)
+    Bytes::from_array([0x90])
+  }
+
+  fn map_cond(self : X64, c : CmpCond) -> @x86_64.Cond {
+    ignore(self)
+    match c {
+      Eq => @x86_64.E
+      Ne => @x86_64.Ne
+      Lt => @x86_64.L
+      Le => @x86_64.Le
+      Gt => @x86_64.G
+      Ge => @x86_64.Ge
+      Below => @x86_64.B
+      AboveEq => @x86_64.Ae
+    }
+  }
+
+  fn emit_mov64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    src : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    if dst != src {
+      e.mov_rr(dst, src)
+    }
+    Done(())
+  }
+
+  fn emit_mov32(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    src : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    e.mov32_rr(dst, src)
+    Done(())
+  }
+
+  fn emit_add64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    lhs : @x86_64.Gpr,
+    rhs : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    x64_emit_add64(e, dst, lhs, rhs)
+    Done(())
+  }
+
+  fn emit_add32(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    lhs : @x86_64.Gpr,
+    rhs : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    x64_emit_add32(e, dst, lhs, rhs)
+    Done(())
+  }
+
+  fn emit_sub64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    lhs : @x86_64.Gpr,
+    rhs : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    if dst == lhs {
+      e.sub_rr(dst, rhs)
+    } else if dst != rhs {
+      e.mov_rr(dst, lhs)
+      e.sub_rr(dst, rhs)
+    } else {
+      e.neg_r(dst)
+      e.add_rr(dst, lhs)
+    }
+    Done(())
+  }
+
+  fn emit_sub32(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    lhs : @x86_64.Gpr,
+    rhs : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    if dst == lhs {
+      e.sub32_rr(dst, rhs)
+      Done(())
+    } else if dst != rhs {
+      e.mov32_rr(dst, lhs)
+      e.sub32_rr(dst, rhs)
+      Done(())
+    } else {
+      Fault("x86_64 sub32 cannot alias dst with rhs")
+    }
+  }
+
+  fn emit_add_imm64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    src : @x86_64.Gpr,
+    imm : Int32,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    if dst != src {
+      e.mov_rr(dst, src)
+    }
+    if imm != 0 {
+      e.add_ri(dst, imm)
+    }
+    Done(())
+  }
+
+  fn emit_mov_imm64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    imm : Int64,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    e.mov_ri64(dst, imm)
+    Done(())
+  }
+
+  fn emit_cmp64(
+    self : X64,
+    e : @x86_64.Emitter,
+    lhs : @x86_64.Gpr,
+    rhs : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    e.cmp_rr(lhs, rhs)
+    Done(())
+  }
+
+  fn emit_cmp32(
+    self : X64,
+    e : @x86_64.Emitter,
+    lhs : @x86_64.Gpr,
+    rhs : @x86_64.Gpr,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    e.cmp32_rr(lhs, rhs)
+    Done(())
+  }
+
+  fn emit_load64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Gpr,
+    addr : @x86_64.Mem,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.mov_rm(dst, addr)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_store64(
+    self : X64,
+    e : @x86_64.Emitter,
+    src : @x86_64.Gpr,
+    addr : @x86_64.Mem,
+  ) -> EmitOutcome[Unit] {
+    ignore(self)
+    try {
+      e.mov_mr(addr, src)
+      Done(())
+    } catch {
+      err => Fault(err.message())
+    }
+  }
+
+  fn emit_fadd64(
+    self : X64,
+    e : @x86_64.Emitter,
+    dst : @x86_64.Xmm,
+    lhs : @x86_64.Xmm,
+    rhs : @x86_64.Xmm,
+  ) -> Unit {
+    ignore(self)
+    x64_emit_fadd(e, dst, lhs, rhs)
+  }
+
+  fn emit_branch(self : X64, e : @x86_64.Emitter, label : @asm.Label) -> Unit {
+    ignore(self)
+    e.jmp(label)
+  }
+
+  fn emit_branch_cond(
+    self : X64,
+    e : @x86_64.Emitter,
+    cond : @x86_64.Cond,
+    label : @asm.Label,
+  ) -> Unit {
+    ignore(self)
+    e.jcc(cond, label)
+  }
+
+  fn emit_ret(self : X64, e : @x86_64.Emitter) -> EmitOutcome[Unit] {
+    ignore(self)
+    e.ret()
+    Done(())
+  }
+
+  fn emit_nop(self : X64, e : @x86_64.Emitter) -> Unit {
+    ignore(self)
+    e.nop()
+  }
+
+  fn disasm(self : X64, code : Bytes) -> String {
+    ignore(self)
+    @x86_64.disasm_bytes(code)
+  }
+}
+
+///|
+/// Monomorphized query returning an ISA's canonical `NOP` encoding.
+#graft.monomorph
+pub fn[I : Isa] isa_nop_inst(isa : I) -> I::Inst {
+  isa.nop_inst()
+}
+
+///|
+/// Monomorphized constructor returning a typed 64-bit register for `I : Isa`.
+#graft.monomorph
+pub fn[I : Isa] isa_typed_reg64(isa : I, idx : UInt32) -> I::Reg {
+  isa.typed_reg64(idx)
+}

@@ -1,0 +1,335 @@
+///|
+test "x86_64 golden encodings" {
+  let e = @x86_64.Emitter::new()
+  e.push(@x86_64.rbp)
+  e.mov_rr(@x86_64.rbp, @x86_64.rsp)
+  e.add_rr(@x86_64.rax, @x86_64.rdi)
+  e.add_ri(@x86_64.r8, 1)
+  e.imul_rr(@x86_64.rax, @x86_64.r9)
+  e.mov_rm(@x86_64.rax, .BaseIndexScaleDisp(@x86_64.rdi, @x86_64.rsi, 8, 16))
+  e.addsd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(1))
+  e.sqrtsd(@x86_64.Xmm::from_index(2), @x86_64.Xmm::from_index(8))
+  e.pop(@x86_64.rbp)
+  e.ret()
+  let code = e.finish()
+  let expected : Array[Byte] = [
+    0x55, // push rbp
+    0x48,
+    0x89,
+    0xE5, // mov rbp, rsp
+    0x48,
+    0x01,
+    0xF8, // add rax, rdi
+    0x49,
+    0x83,
+    0xC0,
+    0x01, // add r8, 1
+    0x49,
+    0x0F,
+    0xAF,
+    0xC1, // imul rax, r9
+    0x48,
+    0x8B,
+    0x44,
+    0xF7,
+    0x10, // mov rax, [rdi + rsi*8 + 16]
+    0xF2,
+    0x0F,
+    0x58,
+    0xC1, // addsd xmm0, xmm1
+    0xF2,
+    0x41,
+    0x0F,
+    0x51,
+    0xD0, // sqrtsd xmm2, xmm8
+    0x5D, // pop rbp
+    0xC3, // ret
+  ]
+  assert_eq(code.length(), expected.length())
+  for i in 0..<expected.length() {
+    assert_eq(code[i], expected[i])
+  }
+  let hex = @x86_64.format_hex(code)
+  assert_true(hex.contains("48 89 e5"))
+  assert_eq(@fmt.format!("bytes={}", code.length()), "bytes=31")
+}
+
+///|
+test "x86_64 forward/backward rel32 branch resolution" {
+  let e = @x86_64.Emitter::new()
+  let loop_head = e.new_label()
+  let exit = e.new_label()
+  e.bind(loop_head)
+  e.cmp_ri(@x86_64.rcx, 0)
+  e.jcc(.E, exit)
+  e.sub_ri(@x86_64.rcx, 1)
+  e.jmp(loop_head)
+  e.bind(exit)
+  e.ret()
+  let code = e.finish()
+  // cmp rcx, 0 (4 bytes) + je +9 (6 bytes) + sub rcx,1 (4 bytes) + jmp -19 (5 bytes) + ret (1 byte) = 20
+  assert_eq(code.length(), 20)
+  // je target = 19, next = 10 => rel32 = 9
+  assert_eq(code[6], 9)
+  // jmp target = 0, next = 19 => rel32 = -19 (0xED)
+  assert_eq(code[15], 0xED)
+}
+
+///|
+test "x86_64 rejects rsp as SIB index" {
+  let e = @x86_64.Emitter::new()
+  let bad = try {
+    e.mov_rm(@x86_64.rax, .BaseIndexScaleDisp(@x86_64.rdi, @x86_64.rsp, 8, 0))
+    false
+  } catch {
+    @asm.InvalidOperand(_) => true
+    _ => false
+  }
+  assert_true(bad)
+}
+
+///|
+test "x86_64 movsd mem, bitwise imm, movzx_rr8, andpd, encode_rel32" {
+  let e = @x86_64.Emitter::new()
+  e.movsd_rm(@x86_64.Xmm::from_index(0), .BaseDisp(@x86_64.r15, 16))
+  e.movsd_mr(.BaseDisp(@x86_64.rsp, 8), @x86_64.Xmm::from_index(9))
+  e.and_ri(@x86_64.rax, 1)
+  e.xor_ri(@x86_64.r8, 1)
+  e.movzx_rr8(@x86_64.rax, @x86_64.rcx)
+  e.andpd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(15))
+  let code = e.finish()
+  let expected : Array[Byte] = [
+    0xF2,
+    0x41,
+    0x0F,
+    0x10,
+    0x47,
+    0x10, // movsd xmm0, [r15 + 16]
+    0xF2,
+    0x44,
+    0x0F,
+    0x11,
+    0x4C,
+    0x24,
+    0x08, // movsd [rsp + 8], xmm9
+    0x48,
+    0x83,
+    0xE0,
+    0x01, // and rax, 1
+    0x49,
+    0x83,
+    0xF0,
+    0x01, // xor r8, 1
+    0x48,
+    0x0F,
+    0xB6,
+    0xC1, // movzx rax, cl
+    0x66,
+    0x41,
+    0x0F,
+    0x54,
+    0xC7, // andpd xmm0, xmm15
+  ]
+  assert_eq(code.length(), expected.length())
+  for i in 0..<expected.length() {
+    assert_eq(code[i], expected[i])
+  }
+  let rel_checks : Array[#(off : Int32, word : UInt32)] = [
+    #(off = -16, word = 0xFFFF_FFF0U),
+    #(off = 64, word = 64U),
+  ]
+  for rc in rel_checks {
+    let #(off~, word~) = rc
+    assert_eq(@x86_64.encode_rel32(off), word)
+  }
+}
+
+///|
+test "x86_64 nop5, jmp_r, and encode_jmp_rel32" {
+  let e = @x86_64.Emitter::new()
+  e.nop5()
+  e.jmp_r(@x86_64.r11)
+  e.jmp_r(@x86_64.rax)
+  let code = e.finish()
+  let expected : Array[Byte] = [
+    0x0F,
+    0x1F,
+    0x44,
+    0x00,
+    0x00, // nop5
+    0x41,
+    0xFF,
+    0xE3, // jmp r11
+    0xFF,
+    0xE0, // jmp rax
+  ]
+  assert_eq(code.length(), expected.length())
+  for i in 0..<expected.length() {
+    assert_eq(code[i], expected[i])
+  }
+  // Forward +21 => rel = 16
+  let fwd = @x86_64.encode_jmp_rel32(21)
+  assert_eq(fwd, Bytes::from_array([0xE9, 0x10, 0x00, 0x00, 0x00]))
+  // Backward -11 => rel = -16 (0xFFFFFFF0)
+  let bwd = @x86_64.encode_jmp_rel32(-11)
+  assert_eq(bwd, Bytes::from_array([0xE9, 0xF0, 0xFF, 0xFF, 0xFF]))
+}
+
+///|
+test "x86_64 disasm_bytes round-trips integer, memory/SIB, control-flow, and SSE4.1 ops" {
+  let e = @x86_64.Emitter::new()
+  let loop_top = e.new_label()
+  e.push(@x86_64.r15)
+  e.mov_rr(@x86_64.r15, @x86_64.rdi)
+  e.mov_ri64(@x86_64.rax, 42L)
+  e.mov_ri64(@x86_64.r8, -100L)
+  e.mov_ri64(@x86_64.r9, 0x1234_5678_9ABC_DEF0L)
+  e.bind(loop_top)
+  e.mov_rm(@x86_64.rax, .BaseIndexScaleDisp(@x86_64.r15, @x86_64.rcx, 8, 16))
+  e.mov_mr8(.BaseDisp(@x86_64.rsp, 4), @x86_64.r11)
+  e.lea(@x86_64.rsi, .BaseDisp(@x86_64.rbp, -8))
+  e.cqo()
+  e.idiv_r(@x86_64.rsi)
+  e.shl_cl(@x86_64.rax)
+  e.sar_cl(@x86_64.r8)
+  e.neg_r(@x86_64.rax)
+  e.not_r(@x86_64.r9)
+  e.cmov(.Ne, @x86_64.rax, @x86_64.r8)
+  e.setcc(.E, @x86_64.rcx)
+  e.movzx_rr8(@x86_64.rcx, @x86_64.rcx)
+  e.cvtsi2sd(@x86_64.Xmm::from_index(0), @x86_64.rax)
+  e.addsd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(1))
+  e.roundsd(@x86_64.Xmm::from_index(2), @x86_64.Xmm::from_index(0), 1)
+  e.ucomisd(@x86_64.Xmm::from_index(2), @x86_64.Xmm::from_index(8))
+  e.movq_xr(@x86_64.r10, @x86_64.Xmm::from_index(2))
+  e.movq_rx(@x86_64.Xmm::from_index(3), @x86_64.r10)
+  e.cvttsd2si(@x86_64.rdx, @x86_64.Xmm::from_index(3))
+  e.nop5()
+  e.call_r(@x86_64.r11)
+  e.jmp_r(@x86_64.r11)
+  e.jcc(.Ae, loop_top)
+  e.pop(@x86_64.r15)
+  e.ret()
+  let code = e.finish()
+  let text = @x86_64.disasm_bytes(code)
+  assert_true(text.contains("push r15"))
+  assert_true(text.contains("mov r15, rdi"))
+  assert_true(text.contains("mov eax, 42"))
+  assert_true(text.contains("mov r8, -100"))
+  assert_true(text.contains("mov r9, 0x123456789abcdef0"))
+  assert_true(text.contains("mov rax, [r15 + rcx*8 + 16]"))
+  assert_true(text.contains("mov byte [rsp + 4], r11b"))
+  assert_true(text.contains("lea rsi, [rbp - 8]"))
+  assert_true(text.contains("cqo"))
+  assert_true(text.contains("idiv rsi"))
+  assert_true(text.contains("shl rax, cl"))
+  assert_true(text.contains("sar r8, cl"))
+  assert_true(text.contains("neg rax"))
+  assert_true(text.contains("not r9"))
+  assert_true(text.contains("cmovne rax, r8"))
+  assert_true(text.contains("sete cl"))
+  assert_true(text.contains("movzx rcx, cl"))
+  assert_true(text.contains("cvtsi2sd xmm0, rax"))
+  assert_true(text.contains("addsd xmm0, xmm1"))
+  assert_true(text.contains("roundsd xmm2, xmm0, 1"))
+  assert_true(text.contains("ucomisd xmm2, xmm8"))
+  assert_true(text.contains("movq r10, xmm2"))
+  assert_true(text.contains("movq xmm3, r10"))
+  assert_true(text.contains("cvttsd2si rdx, xmm3"))
+  assert_true(text.contains("nop5"))
+  assert_true(text.contains("call r11"))
+  assert_true(text.contains("jmp r11"))
+  assert_true(text.contains("jae "))
+  assert_true(text.contains("pop r15"))
+  assert_true(text.contains("ret"))
+  assert_true(!text.contains("db 0x"))
+  // Truncated and unknown byte sequences must decode without panicking.
+  let trunc = Bytes::from_array([0x48, 0x0F, 0xAF])
+  let (t_mn, t_len) = @x86_64.disasm_one(trunc, 0)
+  assert_eq(t_len, 1)
+  assert_eq(t_mn, "db 0x48")
+  let eof = @x86_64.disasm_one(trunc, 3)
+  assert_eq(eof.1, 0)
+}
+
+///|
+test "x86_64 32-bit, shifts, imul, bitops, sse2 integer simd, and relocs" {
+  let e = @x86_64.Emitter::new()
+  e.mov32_rr(@x86_64.rax, @x86_64.rcx)
+  e.mov32_ri(@x86_64.r8, 1234)
+  e.mov32_rm(@x86_64.rdx, .BaseDisp(@x86_64.r12, 8))
+  e.mov32_mr(.BaseDisp(@x86_64.r12, 12), @x86_64.rdx)
+  e.add32_rr(@x86_64.rax, @x86_64.rbx)
+  e.sub32_rr(@x86_64.rax, @x86_64.rbx)
+  e.cmp32_rr(@x86_64.rax, @x86_64.rbx)
+  e.cmp32_ri(@x86_64.rax, 7)
+  e.and32_ri(@x86_64.rax, 0xFF)
+  e.shl32_ri(@x86_64.rax, 3)
+  e.shr32_ri(@x86_64.rax, 2)
+  e.sar32_ri(@x86_64.rax, 1)
+  e.movsxd_rr(@x86_64.rax, @x86_64.rcx)
+  e.movsxd_rm(@x86_64.rdx, .BaseIndexScaleDisp(@x86_64.r14, @x86_64.rcx, 4, 0))
+  e.movzx_rm16(@x86_64.rax, .BaseDisp(@x86_64.rsi, 2))
+  e.movsx_rm8(@x86_64.rax, .BaseDisp(@x86_64.rsi, 0))
+  e.movsx_rm16(@x86_64.rax, .BaseDisp(@x86_64.rsi, 4))
+  e.shl_ri(@x86_64.r8, 16)
+  e.shr_ri(@x86_64.r8, 48)
+  e.sar_ri(@x86_64.r8, 16)
+  e.rol_ri(@x86_64.r8, 5)
+  e.ror_ri(@x86_64.r8, 5)
+  e.imul_rri(@x86_64.rax, @x86_64.rbx, 10)
+  e.imul_rri(@x86_64.rax, @x86_64.rbx, 1000)
+  e.or_ri(@x86_64.rax, 1)
+  e.test_ri(@x86_64.rax, 0x100)
+  e.tzcnt_rr(@x86_64.rcx, @x86_64.rax)
+  e.lzcnt_rr(@x86_64.rdx, @x86_64.rax)
+  e.popcnt_rr(@x86_64.rsi, @x86_64.rax)
+  let x0 = @x86_64.Xmm::from_index(0)
+  let x1 = @x86_64.Xmm::from_index(1)
+  e.movdqu_rm(x0, .BaseDisp(@x86_64.rdi, 0))
+  e.movdqu_mr(.BaseDisp(@x86_64.rsi, 0), x0)
+  e.movd_rx(x1, @x86_64.rax)
+  e.movd_xr(@x86_64.rcx, x1)
+  e.pcmpeqb(x0, x1)
+  e.pmovmskb(@x86_64.rax, x0)
+  e.pxor(x0, x1)
+  e.por(x0, x1)
+  e.pand(x0, x1)
+  e.paddb(x0, x1)
+  e.pshufd(x0, x1, 0x4E)
+  e.lea_rip_extern(@x86_64.r14, "disp_tbl")
+  e.call_extern("slow_helper")
+  let code = e.finish()
+  let d = @x86_64.disasm_bytes(code)
+  assert_true(d.contains("movsxd"))
+  assert_true(d.contains("tzcnt"))
+  assert_true(d.contains("lzcnt"))
+  assert_true(d.contains("popcnt"))
+  assert_true(d.contains("pcmpeqb"))
+  assert_true(d.contains("pmovmskb"))
+  assert_true(d.contains("pshufd"))
+  assert_true(d.contains("movdqu"))
+  assert_true(d.contains("imul rax, rbx, 1000"))
+  assert_eq(e.relocs.length(), 2)
+}
+
+///|
+test "x86_64 TextEmitter produces valid AT&T GAS assembly" {
+  let t = @x86_64.TextEmitter::new()
+  t.text_section()
+  t.p2align(4)
+  t.globl_fn("x64_demo")
+  t.pushq(@x86_64.rbx)
+  t.leaq_rip(".Ltbl", @x86_64.r14)
+  t.movl_mr(.BaseDisp(@x86_64.r13, 0), @x86_64.rax)
+  t.addq_ir(4, @x86_64.r13)
+  t.call_sym("ext_fn")
+  t.popq(@x86_64.rbx)
+  t.ret()
+  t.rodata_section()
+  t.rel32_table(".Ltbl", ["x64_demo"], pad_to=4, pad_label="x64_demo")
+  let s = t.finish()
+  assert_true(s.contains("leaq  .Ltbl(%rip), %r14"))
+  assert_true(s.contains("movl  (%r13), %eax"))
+  assert_true(s.contains(".long x64_demo - .Ltbl"))
+}

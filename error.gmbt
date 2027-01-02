@@ -1,0 +1,25 @@
+///|
+/// Errors raised during assembly, label resolution, or executable memory mapping.
+#derive(Debug, Eq)
+pub(all) suberror AsmError {
+  UnboundLabel(Int32)
+  DuplicateLabel(Int32)
+  BranchOutOfRange(Int32)
+  InvalidImmediate(String)
+  InvalidOperand(String)
+  ExecMapFailed(Int32)
+}
+
+///|
+pub fn AsmError::message(self : AsmError) -> String {
+  match self {
+    UnboundLabel(id) => @fmt.format!("unbound label: {}", id)
+    DuplicateLabel(id) => @fmt.format!("duplicate label binding: {}", id)
+    BranchOutOfRange(off) =>
+      @fmt.format!("branch target out of range at offset {}", off)
+    InvalidImmediate(msg) => @fmt.format!("invalid immediate: {}", msg)
+    InvalidOperand(msg) => @fmt.format!("invalid operand: {}", msg)
+    ExecMapFailed(err) =>
+      @fmt.format!("executable memory mapping failed: errno={}", err)
+  }
+}

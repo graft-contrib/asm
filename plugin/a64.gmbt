@@ -1,0 +1,1169 @@
+///|
+const A64_PKG : String = "graft-contrib/asm/aarch64"
+
+///|
+priv enum A64RegKind {
+  X(Int32)
+  W(Int32)
+  Xzr
+  Wzr
+  Sp
+  Wsp
+  D(Int32)
+  V(Int32)
+}
+
+///|
+fn a64_reg(r : A64RegKind) -> @elab.Quote {
+  match r {
+    X(n) | W(n) => {
+      let id = @elab.Ident::pkg(A64_PKG, "x\{n}")
+      @graft.quote! { $id }
+    }
+    Xzr | Wzr => {
+      let id = @elab.Ident::pkg(A64_PKG, "xzr")
+      @graft.quote! { $id }
+    }
+    Sp | Wsp => {
+      let id = @elab.Ident::pkg(A64_PKG, "sp")
+      @graft.quote! { $id }
+    }
+    D(n) => {
+      let fpr = @elab.Ident::pkg(A64_PKG, "Fpr")
+      @graft.quote! { $fpr::d($n) }
+    }
+    V(n) => {
+      let vreg = @elab.Ident::pkg(A64_PKG, "VReg")
+      @graft.quote! { $vreg::v($n) }
+    }
+  }
+}
+
+///|
+fn a64_is_w(r : A64RegKind) -> Bool {
+  match r {
+    W(_) | Wzr | Wsp => true
+    _ => false
+  }
+}
+
+///|
+fn a64_is_x(r : A64RegKind) -> Bool {
+  match r {
+    X(_) | Xzr | Sp => true
+    _ => false
+  }
+}
+
+///|
+fn a64_is_sp(r : A64RegKind) -> Bool {
+  match r {
+    Sp | Wsp => true
+    _ => false
+  }
+}
+
+///|
+fn a64_is_zr(r : A64RegKind) -> Bool {
+  match r {
+    Xzr | Wzr => true
+    _ => false
+  }
+}
+
+///|
+fn parse_a64_reg(raw : String) -> Result[A64RegKind, (String, String?)] {
+  let s = ascii_lower(raw.trim().to_owned())
+  if s == "xzr" {
+    return Ok(Xzr)
+  }
+  if s == "wzr" {
+    return Ok(Wzr)
+  }
+  if s == "sp" {
+    return Ok(Sp)
+  }
+  if s == "wsp" {
+    return Ok(Wsp)
+  }
+  if s == "lr" {
+    return Ok(X(30))
+  }
+  if s == "fp" {
+    return Ok(X(29))
+  }
+  if s.length() >= 2 {
+    let pfx = s.code_unit_at(0)
+    let num_s = s.clamped_view(start=1, end=s.length()).to_owned()
+    if pfx == 0x78 || pfx == 0x77 {
+      match parse_i64_lit(num_s) {
+        Some(n64) => {
+          if n64 == 31L {
+            let hint = if pfx == 0x78 {
+              "use `xzr` or `sp` explicitly instead of `x31`"
+            } else {
+              "use `wzr` or `wsp` explicitly instead of `w31`"
+            }
+            return Err(("invalid AArch64 register '\{raw}'", Some(hint)))
+          }
+          if n64 < 0L || n64 > 30L {
+            return Err(
+              (
+                "AArch64 GPR '\{raw}' out of range 0..30",
+                Some("valid GPRs are x0..x30/xzr/sp and w0..w30/wzr/wsp"),
+              ),
+            )
+          }
+          let n = n64.to_int()
+          return Ok(if pfx == 0x78 { X(n) } else { W(n) })
+        }
+        None => ()
+      }
+    } else if pfx == 0x64 {
+      match parse_i64_lit(num_s) {
+        Some(n64) => {
+          if n64 < 0L || n64 > 31L {
+            return Err(("AArch64 FPR '\{raw}' out of range d0..d31", None))
+          }
+          return Ok(D(n64.to_int()))
+        }
+        None => ()
+      }
+    } else if pfx == 0x76 || pfx == 0x71 {
+      let clean = match num_s.find(".") {
+        Some(dot) => num_s.clamped_view(start=0, end=dot).to_owned()
+        None => num_s
+      }
+      match parse_i64_lit(clean) {
+        Some(n64) => {
+          if n64 < 0L || n64 > 31L {
+            return Err(
+              ("AArch64 vector register '\{raw}' out of range 0..31", None),
+            )
+          }
+          return Ok(V(n64.to_int()))
+        }
+        None => ()
+      }
+    }
+  }
+  Err(("unknown AArch64 register '\{raw}'", None))
+}
+
+///|
+fn parse_a64_cond(raw : String) -> String? {
+  match ascii_lower(raw.trim().to_owned()) {
+    "eq" => Some("Eq")
+    "ne" => Some("Ne")
+    "hs" | "cs" => Some("Hs")
+    "lo" | "cc" => Some("Lo")
+    "mi" => Some("Mi")
+    "pl" => Some("Pl")
+    "vs" => Some("Vs")
+    "vc" => Some("Vc")
+    "hi" => Some("Hi")
+    "ls" => Some("Ls")
+    "ge" => Some("Ge")
+    "lt" => Some("Lt")
+    "gt" => Some("Gt")
+    "le" => Some("Le")
+    "al" => Some("Al")
+    "nv" => Some("Nv")
+    _ => None
+  }
+}
+
+///|
+fn parse_a64_bracket_mem(raw : String) -> Result[#(
+  base : A64RegKind,
+  off : Int32,
+  has_off : Bool,
+  pre_idx : Bool,
+), (String, String?)] {
+  let t = raw.trim().to_owned()
+  let pre_idx = t.has_suffix("!")
+  let body = if pre_idx {
+    t.clamped_view(start=0, end=t.length() - 1).to_owned().trim().to_owned()
+  } else {
+    t
+  }
+  if !body.has_prefix("[") || !body.has_suffix("]") {
+    return Err(
+      ("expected memory operand `[base, #offset]`, got '\{raw}'", None),
+    )
+  }
+  let inner = body.clamped_view(start=1, end=body.length() - 1).to_owned()
+  let parts = split_operands(inner)
+  if parts.is_empty() || parts.length() > 2 {
+    return Err(("invalid AArch64 memory operand '\{raw}'", None))
+  }
+  let base = match parse_a64_reg(parts[0]) {
+    Ok(r) =>
+      if !a64_is_x(r) {
+        return Err(
+          (
+            "memory base '\{parts[0]}' must be a 64-bit register (x0..x30 or sp)",
+            None,
+          ),
+        )
+      } else if a64_is_zr(r) {
+        return Err(
+          (
+            "memory base register cannot be `xzr`",
+            Some("use `sp` or `x0..x30` as base register"),
+          ),
+        )
+      } else {
+        r
+      }
+    Err(e) => return Err(e)
+  }
+  let has_off = parts.length() == 2
+  let off : Int32 = if has_off {
+    match parse_i64_lit(parts[1]) {
+      Some(v) =>
+        match i64_to_i32_checked(v) {
+          Some(i32v) => i32v
+          None =>
+            return Err(
+              ("memory offset '\{parts[1]}' exceeds 32-bit range", None),
+            )
+        }
+      None => return Err(("invalid memory offset '\{parts[1]}'", None))
+    }
+  } else {
+    0
+  }
+  Ok(#(base~, off~, has_off~, pre_idx~))
+}
+
+///|
+fn check_a64_no_sp(r : A64RegKind, mn : String, line : AsmLine) using (
+  isa : String,
+) -> Unit raise @elab.ElabFail {
+  if a64_is_sp(r) {
+    raise fail_asm(
+      line,
+      "instruction '\{mn}' does not accept stack pointer (`sp`/`wsp`)",
+      note="only add/sub immediate and memory base operands accept `sp`",
+    )
+  }
+}
+
+///|
+fn check_a64_same_width(
+  a : A64RegKind,
+  b : A64RegKind,
+  mn : String,
+  line : AsmLine,
+) using (isa : String) -> Unit raise @elab.ElabFail {
+  if (a64_is_x(a) && a64_is_w(b)) || (a64_is_w(a) && a64_is_x(b)) {
+    raise fail_asm(
+      line,
+      "operand width mismatch in '\{mn}': cannot mix 64-bit `x` and 32-bit `w` registers",
+    )
+  }
+}
+
+///|
+fn parse_a64_gpr_op(raw : String, line : AsmLine) using (
+  isa : String,
+) -> A64RegKind raise @elab.ElabFail {
+  match parse_a64_reg(raw) {
+    Ok(r) =>
+      if a64_is_x(r) || a64_is_w(r) {
+        r
+      } else {
+        raise fail_asm(line, "expected GPR register, got '\{raw}'")
+      }
+    Err((msg, note)) => raise fail_asm(line, msg, note?)
+  }
+}
+
+///|
+fn parse_a64_fpr_op(raw : String, line : AsmLine) using (
+  isa : String,
+) -> A64RegKind raise @elab.ElabFail {
+  match parse_a64_reg(raw) {
+    Ok(D(n)) => D(n)
+    Ok(_) =>
+      raise fail_asm(
+        line,
+        "expected scalar double register `d0..d31`, got '\{raw}'",
+      )
+    Err((msg, note)) => raise fail_asm(line, msg, note?)
+  }
+}
+
+///|
+fn check_a64_require_x(r : A64RegKind, mn : String, line : AsmLine) using (
+  isa : String,
+) -> Unit raise @elab.ElabFail {
+  if a64_is_w(r) {
+    raise fail_asm(
+      line,
+      "`\{mn}` requires 64-bit `x` registers (32-bit `w` form not supported)",
+    )
+  }
+}
+
+///|
+/// Compiles an `@asm.a64$|...` inline-assembly tag block into direct
+/// `@aarch64.Emitter` calls using pre-elaborated `ExprId` splices and
+/// spanned `@elab.Diag` validation.
+fn expand_a64_tag(
+  ctx : @elab.TermCtx,
+  site : @elab.TermSite,
+) -> @elab.TermOut raise @elab.ElabFail {
+  given isa : String = "a64"
+  guard site is Tag(parts~, splices~, span~, ..) else {
+    let sp = match site {
+      Tag(span~, ..) | Expr(span~, ..) => span
+    }
+    raise @elab.ElabFail::Failed(
+      @elab.Diag::error(
+        "asm/a64: expected tagged block `@asm.a64$|...`",
+        span=sp,
+      ),
+    )
+  }
+  let lines = assemble_tag_lines(parts, splices.length())
+  if lines.is_empty() {
+    raise @elab.ElabFail::Failed(
+      @elab.Diag::error("asm/a64: empty inline-assembly block", span~),
+    )
+  }
+  let scope = ctx.fresh_scope()
+  let emit_ident = @elab.Ident::hygienic("__e", scope)
+  let used_splices : Array[Bool] = Array::make(splices.length(), false)
+  let mut target_emitter : TargetEmitter? = None
+  let mut start_idx : Int32 = 0
+  let #(mn = first_mn, rest = first_rest) = split_mnemonic(lines[0].text)
+  if first_mn == ".into" {
+    if first_rest.is_empty() {
+      raise fail_asm(
+        lines[0],
+        "`.into` requires an `@aarch64.Emitter` expression",
+      )
+    }
+    match parse_splice_idx(first_rest, splices.length()) {
+      Some(sidx) => {
+        let eid = elab_splice_id(ctx, splices, used_splices, sidx, lines[0])
+        target_emitter = Some(Splice(eid))
+      }
+      None =>
+        if is_valid_mbt_ident(first_rest) {
+          target_emitter = Some(Ident(@elab.Ident::raw(first_rest)))
+        } else {
+          raise fail_asm(
+            lines[0],
+            "`.into` expects an emitter splice or identifier, got '\{first_rest}'",
+          )
+        }
+    }
+    start_idx = 1
+  }
+  let labels : Map[String, @elab.Ident] = Map([])
+  let label_idents : Array[@elab.Ident] = []
+  let mut p1_idx = start_idx
+  while p1_idx < lines.length() {
+    let line = lines[p1_idx]
+    p1_idx += 1
+    if parse_label_def(line.text) is Some(lname) {
+      if labels.get(lname) is Some(_) {
+        raise fail_asm(line, "duplicate label definition '\{lname}:'")
+      }
+      guard label_var_name(lname) is Some(vname) else {
+        raise fail_asm(line, "invalid label name '\{lname}'")
+      }
+      let lid = @elab.Ident::hygienic(vname, scope)
+      labels[lname] = lid
+      label_idents.push(lid)
+    }
+  }
+  let stmts : Array[@elab.Quote] = []
+  let mut idx = start_idx
+  while idx < lines.length() {
+    let line = lines[idx]
+    idx += 1
+    if parse_label_def(line.text) is Some(lname) {
+      let lid : @elab.Ident = labels.get(lname).unwrap()
+      stmts.push(@graft.quote! { $emit_ident.bind($lid) })
+      continue
+    }
+    let #(mn~, rest~) = split_mnemonic(line.text)
+    let ops = split_operands(rest)
+    match mn {
+      "nop" => {
+        if !ops.is_empty() {
+          raise fail_asm(line, "`nop` takes no operands")
+        }
+        stmts.push(@graft.quote! { $emit_ident.nop() })
+      }
+      "ret" =>
+        if ops.is_empty() {
+          stmts.push(@graft.quote! { $emit_ident.ret() })
+        } else if ops.length() == 1 {
+          let rn = parse_a64_gpr_op(ops[0], line)
+          check_a64_require_x(rn, mn, line)
+          check_a64_no_sp(rn, mn, line)
+          let rn_q = a64_reg(rn)
+          stmts.push(@graft.quote! { $emit_ident.ret(rn=$rn_q) })
+        } else {
+          raise fail_asm(line, "`ret` accepts 0 or 1 register operand")
+        }
+      "dmb" =>
+        if ops.length() == 1 && ascii_lower(ops[0]) == "ish" {
+          stmts.push(@graft.quote! { $emit_ident.dmb_ish() })
+        } else {
+          raise fail_asm(line, "expected `dmb ish`")
+        }
+      "brk" =>
+        if ops.is_empty() {
+          stmts.push(@graft.quote! { $emit_ident.brk() })
+        } else if ops.length() == 1 {
+          match parse_splice_idx(ops[0], splices.length()) {
+            Some(sidx) => {
+              let eid = elab_splice_id(
+                ctx,
+                splices,
+                used_splices,
+                sidx,
+                line,
+                expected=@elab.Ty::Prim(@elab.PrimTy::UInt),
+              )
+              stmts.push(@graft.quote! { $emit_ident.brk(imm16=($eid)) })
+            }
+            None =>
+              match parse_i64_lit(ops[0]) {
+                Some(v) if v >= 0L &&
+                  v <= 65535L &&
+                  @bounds.is_valid_a64_imm16(v.to_int()) => {
+                  let imm16 : UInt32 = v.to_uint()
+                  stmts.push(@graft.quote! { $emit_ident.brk(imm16=$imm16) })
+                }
+                _ =>
+                  raise fail_asm(
+                    line,
+                    "`brk` immediate '\{ops[0]}' out of range 0..65535",
+                  )
+              }
+          }
+        } else {
+          raise fail_asm(line, "`brk` expects 0 or 1 immediate operand")
+        }
+      "mov" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`mov` expects 2 operands: `mov rd, rm|#imm`")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        let rd_q = a64_reg(rd)
+        match parse_splice_idx(ops[1], splices.length()) {
+          Some(sidx) => {
+            check_a64_require_x(rd, mn, line)
+            check_a64_no_sp(rd, mn, line)
+            let eid = elab_splice_id(
+              ctx,
+              splices,
+              used_splices,
+              sidx,
+              line,
+              expected=@elab.Ty::Prim(@elab.PrimTy::Int64),
+            )
+            stmts.push(@graft.quote! { $emit_ident.mov_imm64($rd_q, ($eid)) })
+          }
+          None =>
+            match parse_i64_lit(ops[1]) {
+              Some(v) => {
+                check_a64_require_x(rd, mn, line)
+                check_a64_no_sp(rd, mn, line)
+                stmts.push(@graft.quote! { $emit_ident.mov_imm64($rd_q, $v) })
+              }
+              None => {
+                let rm = parse_a64_gpr_op(ops[1], line)
+                check_a64_same_width(rd, rm, mn, line)
+                let rm_q = a64_reg(rm)
+                if a64_is_w(rd) {
+                  check_a64_no_sp(rd, mn, line)
+                  check_a64_no_sp(rm, mn, line)
+                  stmts.push(@graft.quote! { $emit_ident.mov_w($rd_q, $rm_q) })
+                } else {
+                  stmts.push(@graft.quote! { $emit_ident.mov($rd_q, $rm_q) })
+                }
+              }
+            }
+        }
+      }
+      "movz" | "movn" | "movk" => {
+        if ops.length() < 2 || ops.length() > 3 {
+          raise fail_asm(line, "`\{mn}` expects `rd, #imm16 [, lsl #shift]`")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        check_a64_require_x(rd, mn, line)
+        check_a64_no_sp(rd, mn, line)
+        let rd_q = a64_reg(rd)
+        let meth = @elab.Ident::raw(mn)
+        let hw : Int32 = if ops.length() == 3 {
+          let sh_s = ascii_lower(ops[2])
+          if !sh_s.has_prefix("lsl") {
+            raise fail_asm(line, "expected `lsl #shift`, got '\{ops[2]}'")
+          }
+          let amt_s = sh_s.clamped_view(start=3, end=sh_s.length()).to_owned()
+          match parse_i64_lit(amt_s) {
+            Some(0L) => 0
+            Some(16L) => 1
+            Some(32L) => 2
+            Some(48L) => 3
+            _ =>
+              raise fail_asm(
+                line,
+                "`\{mn}` shift '\{ops[2]}' must be one of 0, 16, 32, 48",
+              )
+          }
+        } else {
+          0
+        }
+        match parse_splice_idx(ops[1], splices.length()) {
+          Some(sidx) => {
+            let eid = elab_splice_id(
+              ctx,
+              splices,
+              used_splices,
+              sidx,
+              line,
+              expected=@elab.Ty::Prim(@elab.PrimTy::UInt),
+            )
+            stmts.push(
+              @graft.quote! { $emit_ident.$meth($rd_q, ($eid), hw=$hw) },
+            )
+          }
+          None =>
+            match parse_i64_lit(ops[1]) {
+              Some(v) if v >= 0L &&
+                v <= 65535L &&
+                @bounds.is_valid_a64_imm16(v.to_int()) => {
+                let imm16 : UInt32 = v.to_uint()
+                stmts.push(
+                  @graft.quote! { $emit_ident.$meth($rd_q, $imm16, hw=$hw) },
+                )
+              }
+              _ =>
+                raise fail_asm(
+                  line,
+                  "`\{mn}` immediate '\{ops[1]}' out of range 0..65535",
+                )
+            }
+        }
+      }
+      "add" | "adds" | "sub" | "subs" => {
+        if ops.length() != 3 {
+          raise fail_asm(
+            line,
+            "`\{mn}` expects 3 operands: `rd, rn, rm|#imm12`",
+          )
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        let rn = parse_a64_gpr_op(ops[1], line)
+        check_a64_same_width(rd, rn, mn, line)
+        let rd_q = a64_reg(rd)
+        let rn_q = a64_reg(rn)
+        let is_imm_tok = ops[2].has_prefix("#") ||
+          parse_i64_lit(ops[2]) is Some(_)
+        let splice_opt = parse_splice_idx(ops[2], splices.length())
+        if is_imm_tok || splice_opt is Some(_) {
+          if a64_is_w(rd) {
+            raise fail_asm(
+              line,
+              "32-bit immediate `\{mn}` is not supported; use 64-bit `x` registers",
+            )
+          }
+          let sets_flags = mn == "adds" || mn == "subs"
+          if sets_flags {
+            check_a64_no_sp(rd, mn, line)
+          } else if a64_is_zr(rd) {
+            raise fail_asm(
+              line,
+              "`\{mn}` immediate destination cannot be `xzr`",
+            )
+          }
+          if a64_is_zr(rn) {
+            raise fail_asm(line, "`\{mn}` immediate source cannot be `xzr`")
+          }
+          let meth = @elab.Ident::raw("\{mn}_imm")
+          match splice_opt {
+            Some(sidx) => {
+              let eid = elab_splice_id(
+                ctx,
+                splices,
+                used_splices,
+                sidx,
+                line,
+                expected=@elab.Ty::Prim(@elab.PrimTy::Int),
+              )
+              stmts.push(
+                @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, ($eid)) },
+              )
+            }
+            None =>
+              match parse_i64_lit(ops[2]) {
+                Some(v) if v >= 0L &&
+                  v <= 4095L &&
+                  @bounds.is_valid_a64_imm12(v.to_int()) => {
+                  let imm : Int32 = v.to_int()
+                  stmts.push(
+                    @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $imm) },
+                  )
+                }
+                _ =>
+                  raise fail_asm(
+                    line,
+                    "`\{mn}` immediate '\{ops[2]}' out of range 0..4095",
+                  )
+              }
+          }
+        } else {
+          let rm = parse_a64_gpr_op(ops[2], line)
+          check_a64_same_width(rd, rm, mn, line)
+          check_a64_no_sp(rd, mn, line)
+          check_a64_no_sp(rn, mn, line)
+          check_a64_no_sp(rm, mn, line)
+          let rm_q = a64_reg(rm)
+          let meth = @elab.Ident::raw(if a64_is_w(rd) { "\{mn}_w" } else { mn })
+          stmts.push(@graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $rm_q) })
+        }
+      }
+      "cmp" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`cmp` expects 2 operands: `rn, rm|#imm12`")
+        }
+        let rn = parse_a64_gpr_op(ops[0], line)
+        let rn_q = a64_reg(rn)
+        let is_imm_tok = ops[1].has_prefix("#") ||
+          parse_i64_lit(ops[1]) is Some(_)
+        let splice_opt = parse_splice_idx(ops[1], splices.length())
+        if is_imm_tok || splice_opt is Some(_) {
+          if a64_is_zr(rn) {
+            raise fail_asm(line, "`cmp` immediate source cannot be `xzr`/`wzr`")
+          }
+          let meth = @elab.Ident::raw(
+            if a64_is_w(rn) { "cmp_w_imm" } else { "cmp_imm" },
+          )
+          match splice_opt {
+            Some(sidx) => {
+              let eid = elab_splice_id(
+                ctx,
+                splices,
+                used_splices,
+                sidx,
+                line,
+                expected=@elab.Ty::Prim(@elab.PrimTy::Int),
+              )
+              stmts.push(@graft.quote! { $emit_ident.$meth($rn_q, ($eid)) })
+            }
+            None =>
+              match parse_i64_lit(ops[1]) {
+                Some(v) if v >= 0L &&
+                  v <= 4095L &&
+                  @bounds.is_valid_a64_imm12(v.to_int()) => {
+                  let imm : Int32 = v.to_int()
+                  stmts.push(@graft.quote! { $emit_ident.$meth($rn_q, $imm) })
+                }
+                _ =>
+                  raise fail_asm(
+                    line,
+                    "`cmp` immediate '\{ops[1]}' out of range 0..4095",
+                  )
+              }
+          }
+        } else {
+          let rm = parse_a64_gpr_op(ops[1], line)
+          check_a64_same_width(rn, rm, mn, line)
+          check_a64_no_sp(rn, mn, line)
+          check_a64_no_sp(rm, mn, line)
+          let rm_q = a64_reg(rm)
+          let meth = @elab.Ident::raw(
+            if a64_is_w(rn) { "cmp_w" } else { "cmp" },
+          )
+          stmts.push(@graft.quote! { $emit_ident.$meth($rn_q, $rm_q) })
+        }
+      }
+      "mul"
+      | "smulh"
+      | "sdiv"
+      | "udiv"
+      | "and"
+      | "orr"
+      | "eor"
+      | "bic"
+      | "bics" => {
+        if ops.length() != 3 {
+          raise fail_asm(line, "`\{mn}` expects 3 GPR operands")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        let rn = parse_a64_gpr_op(ops[1], line)
+        let rd_q = a64_reg(rd)
+        let rn_q = a64_reg(rn)
+        let is_imm_tok = ops[2].has_prefix("#") ||
+          parse_i64_lit(ops[2]) is Some(_)
+        let splice_opt = parse_splice_idx(ops[2], splices.length())
+        if (mn == "and" || mn == "orr" || mn == "eor" || mn == "bic") &&
+          (is_imm_tok || splice_opt is Some(_)) {
+          if a64_is_w(rd) {
+            raise fail_asm(
+              line,
+              "32-bit immediate `\{mn}` is not supported; use 64-bit `x` registers",
+            )
+          }
+          if a64_is_zr(rd) {
+            raise fail_asm(
+              line,
+              "`\{mn}` immediate destination cannot be `xzr`",
+            )
+          }
+          check_a64_no_sp(rn, mn, line)
+          let meth = @elab.Ident::raw("\{mn}_imm")
+          match splice_opt {
+            Some(sidx) => {
+              let eid = elab_splice_id(
+                ctx,
+                splices,
+                used_splices,
+                sidx,
+                line,
+                expected=@elab.Ty::Prim(@elab.PrimTy::UInt64),
+              )
+              stmts.push(
+                @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, ($eid)) },
+              )
+            }
+            None =>
+              match parse_i64_lit(ops[2]) {
+                Some(v) => {
+                  let u : UInt64 = v.reinterpret_as_uint64()
+                  guard @bounds.encode_logical_imm64(u) is Some(_) else {
+                    raise fail_asm(
+                      line,
+                      "`\{mn}` logical bitmask immediate '\{ops[2]}' is not encodable in AArch64",
+                    )
+                  }
+                  stmts.push(
+                    @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $u) },
+                  )
+                }
+                None =>
+                  raise fail_asm(line, "invalid `\{mn}` immediate '\{ops[2]}'")
+              }
+          }
+          continue
+        }
+        let rm = parse_a64_gpr_op(ops[2], line)
+        check_a64_same_width(rd, rn, mn, line)
+        check_a64_same_width(rd, rm, mn, line)
+        check_a64_no_sp(rd, mn, line)
+        check_a64_no_sp(rn, mn, line)
+        check_a64_no_sp(rm, mn, line)
+        let rm_q = a64_reg(rm)
+        let meth = @elab.Ident::raw(
+          match (mn, a64_is_w(rd)) {
+            ("and", false) => "and_reg"
+            ("orr", false) => "orr_reg"
+            ("eor", false) => "eor_reg"
+            ("and", true) => "and_w"
+            ("orr", true) => "orr_w"
+            ("eor", true) => "eor_w"
+            ("mul", true) => "mul_w"
+            (_, true) =>
+              raise fail_asm(line, "`\{mn}` requires 64-bit `x` registers")
+            (m, false) => m
+          },
+        )
+        stmts.push(@graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $rm_q) })
+      }
+      "lsl" | "lsr" | "asr" => {
+        if ops.length() != 3 {
+          raise fail_asm(line, "`\{mn}` expects `rd, rn, rm|#shift`")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        let rn = parse_a64_gpr_op(ops[1], line)
+        check_a64_same_width(rd, rn, mn, line)
+        check_a64_no_sp(rd, mn, line)
+        check_a64_no_sp(rn, mn, line)
+        let rd_q = a64_reg(rd)
+        let rn_q = a64_reg(rn)
+        let is_imm_tok = ops[2].has_prefix("#") ||
+          parse_i64_lit(ops[2]) is Some(_)
+        let splice_opt = parse_splice_idx(ops[2], splices.length())
+        if is_imm_tok || splice_opt is Some(_) {
+          let max_sh : Int64 = if a64_is_w(rd) { 31L } else { 63L }
+          let meth = @elab.Ident::raw(
+            if a64_is_w(rd) { "\{mn}_w_imm" } else { "\{mn}_imm" },
+          )
+          match splice_opt {
+            Some(sidx) => {
+              let eid = elab_splice_id(
+                ctx,
+                splices,
+                used_splices,
+                sidx,
+                line,
+                expected=@elab.Ty::Prim(@elab.PrimTy::Int),
+              )
+              stmts.push(
+                @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, ($eid)) },
+              )
+            }
+            None =>
+              match parse_i64_lit(ops[2]) {
+                Some(v) if v >= 0L && v <= max_sh => {
+                  let sh : Int32 = v.to_int()
+                  stmts.push(
+                    @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $sh) },
+                  )
+                }
+                _ =>
+                  raise fail_asm(
+                    line,
+                    "`\{mn}` shift '\{ops[2]}' out of range 0..\{max_sh}",
+                  )
+              }
+          }
+        } else {
+          let rm = parse_a64_gpr_op(ops[2], line)
+          if a64_is_w(rd) || a64_is_w(rm) {
+            raise fail_asm(
+              line,
+              "register-shift `\{mn}` requires 64-bit `x` registers",
+            )
+          }
+          check_a64_no_sp(rm, mn, line)
+          let rm_q = a64_reg(rm)
+          let meth = @elab.Ident::raw("\{mn}_reg")
+          stmts.push(@graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $rm_q) })
+        }
+      }
+      "neg" | "negs" | "mvn" | "clz" | "rbit" | "rev" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`\{mn}` expects 2 GPR operands")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        let rn = parse_a64_gpr_op(ops[1], line)
+        if a64_is_w(rd) || a64_is_w(rn) {
+          raise fail_asm(line, "`\{mn}` requires 64-bit `x` registers")
+        }
+        check_a64_no_sp(rd, mn, line)
+        check_a64_no_sp(rn, mn, line)
+        let rd_q = a64_reg(rd)
+        let rn_q = a64_reg(rn)
+        let meth = @elab.Ident::raw(if mn == "mvn" { "mvn_reg" } else { mn })
+        stmts.push(@graft.quote! { $emit_ident.$meth($rd_q, $rn_q) })
+      }
+      "cset" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`cset` expects `rd, cond`")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        check_a64_require_x(rd, mn, line)
+        check_a64_no_sp(rd, mn, line)
+        guard parse_a64_cond(ops[1]) is Some(cc) else {
+          raise fail_asm(line, "unknown AArch64 condition code '\{ops[1]}'")
+        }
+        let rd_q = a64_reg(rd)
+        let cc_id = @elab.Ident::pkg(A64_PKG, cc)
+        stmts.push(@graft.quote! { $emit_ident.cset($rd_q, $cc_id) })
+      }
+      "csel" | "csinc" => {
+        if ops.length() != 4 {
+          raise fail_asm(line, "`\{mn}` expects `rd, rn, rm, cond`")
+        }
+        let rd = parse_a64_gpr_op(ops[0], line)
+        let rn = parse_a64_gpr_op(ops[1], line)
+        let rm = parse_a64_gpr_op(ops[2], line)
+        check_a64_same_width(rd, rn, mn, line)
+        check_a64_same_width(rd, rm, mn, line)
+        check_a64_require_x(rd, mn, line)
+        check_a64_no_sp(rd, mn, line)
+        check_a64_no_sp(rn, mn, line)
+        check_a64_no_sp(rm, mn, line)
+        guard parse_a64_cond(ops[3]) is Some(cc) else {
+          raise fail_asm(line, "unknown AArch64 condition code '\{ops[3]}'")
+        }
+        let rd_q = a64_reg(rd)
+        let rn_q = a64_reg(rn)
+        let rm_q = a64_reg(rm)
+        let cc_id = @elab.Ident::pkg(A64_PKG, cc)
+        let meth = @elab.Ident::raw(mn)
+        stmts.push(
+          @graft.quote! { $emit_ident.$meth($rd_q, $rn_q, $rm_q, $cc_id) },
+        )
+      }
+      "b" | "bl" => {
+        if ops.length() != 1 {
+          raise fail_asm(line, "`\{mn}` expects 1 label operand")
+        }
+        guard labels.get(ops[0]) is Some(lid) else {
+          raise fail_asm(
+            line,
+            "undefined label '\{ops[0]}' in `\{mn}`",
+            note="declare local labels as `<name>:` inside the same `@asm.a64$|` block",
+          )
+        }
+        let lid : @elab.Ident = lid
+        let meth = @elab.Ident::raw(mn)
+        stmts.push(@graft.quote! { $emit_ident.$meth($lid) })
+      }
+      "cbz" | "cbnz" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`\{mn}` expects `rt, label`")
+        }
+        let rt = parse_a64_gpr_op(ops[0], line)
+        check_a64_no_sp(rt, mn, line)
+        guard labels.get(ops[1]) is Some(lid) else {
+          raise fail_asm(line, "undefined label '\{ops[1]}' in `\{mn}`")
+        }
+        let lid : @elab.Ident = lid
+        let rt_q = a64_reg(rt)
+        let meth = @elab.Ident::raw(if a64_is_w(rt) { "\{mn}_w" } else { mn })
+        stmts.push(@graft.quote! { $emit_ident.$meth($rt_q, $lid) })
+      }
+      "br" | "blr" => {
+        if ops.length() != 1 {
+          raise fail_asm(line, "`\{mn}` expects 1 GPR operand")
+        }
+        let rn = parse_a64_gpr_op(ops[0], line)
+        check_a64_require_x(rn, mn, line)
+        check_a64_no_sp(rn, mn, line)
+        let rn_q = a64_reg(rn)
+        let meth = @elab.Ident::raw(mn)
+        stmts.push(@graft.quote! { $emit_ident.$meth($rn_q) })
+      }
+      "ldr" | "str" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`\{mn}` expects `rt, [base, #off]`")
+        }
+        let rt = match parse_a64_reg(ops[0]) {
+          Ok(r) => r
+          Err((msg, note)) => raise fail_asm(line, msg, note?)
+        }
+        let #(base~, off~, pre_idx~, ..) = match parse_a64_bracket_mem(ops[1]) {
+          Ok(m) => m
+          Err((msg, note)) => raise fail_asm(line, msg, note?)
+        }
+        let rt_q = a64_reg(rt)
+        let base_q = a64_reg(base)
+        match rt {
+          D(_) => {
+            if pre_idx {
+              raise fail_asm(line, "pre-indexed FPR load/store not supported")
+            }
+            if !@bounds.is_valid_a64_scaled_or_unscaled_64(off) {
+              raise fail_asm(
+                line,
+                "`\{mn}` 64-bit FPR offset \{off} out of encodable range",
+                note="must be 8-byte aligned in 0..32760 or unscaled in -256..255",
+              )
+            }
+            let meth = @elab.Ident::raw("\{mn}_d_imm")
+            stmts.push(
+              @graft.quote! { $emit_ident.$meth($rt_q, $base_q, $off) },
+            )
+          }
+          _ if a64_is_x(rt) => {
+            check_a64_no_sp(rt, mn, line)
+            if pre_idx {
+              if !@bounds.is_valid_a64_simm9(off) {
+                raise fail_asm(
+                  line,
+                  "`\{mn}` pre-index offset \{off} out of range -256..255",
+                )
+              }
+              let meth = @elab.Ident::raw("\{mn}_pre")
+              stmts.push(
+                @graft.quote! { $emit_ident.$meth($rt_q, $base_q, $off) },
+              )
+            } else {
+              if !@bounds.is_valid_a64_scaled_or_unscaled_64(off) {
+                raise fail_asm(
+                  line,
+                  "`\{mn}` 64-bit offset \{off} out of encodable range",
+                  note="must be 8-byte aligned in 0..32760 or unscaled in -256..255",
+                )
+              }
+              let meth = @elab.Ident::raw("\{mn}_imm")
+              stmts.push(
+                @graft.quote! { $emit_ident.$meth($rt_q, $base_q, $off) },
+              )
+            }
+          }
+          _ if a64_is_w(rt) => {
+            if pre_idx {
+              raise fail_asm(
+                line,
+                "pre-indexed 32-bit load/store not supported",
+              )
+            }
+            check_a64_no_sp(rt, mn, line)
+            if !@bounds.is_valid_a64_uimm32_off(off) {
+              raise fail_asm(
+                line,
+                "`\{mn}` 32-bit offset \{off} must be 4-byte aligned in 0..16380",
+              )
+            }
+            let meth = @elab.Ident::raw("\{mn}_w_imm")
+            stmts.push(
+              @graft.quote! { $emit_ident.$meth($rt_q, $base_q, $off) },
+            )
+          }
+          _ =>
+            raise fail_asm(
+              line,
+              "unsupported `\{mn}` target register '\{ops[0]}'",
+            )
+        }
+      }
+      "stp" | "ldp" => {
+        if ops.length() < 3 || ops.length() > 4 {
+          raise fail_asm(line, "`\{mn}` expects `rt1, rt2, [base, #off]`")
+        }
+        let rt1 = parse_a64_gpr_op(ops[0], line)
+        let rt2 = parse_a64_gpr_op(ops[1], line)
+        check_a64_same_width(rt1, rt2, mn, line)
+        check_a64_require_x(rt1, mn, line)
+        check_a64_no_sp(rt1, mn, line)
+        check_a64_no_sp(rt2, mn, line)
+        let #(base~, off~, has_off~, pre_idx~) = match parse_a64_bracket_mem(
+          ops[2],
+        ) {
+          Ok(m) => m
+          Err((msg, note)) => raise fail_asm(line, msg, note?)
+        }
+        let is_post = ops.length() == 4
+        if pre_idx && is_post {
+          raise fail_asm(
+            line,
+            "`\{mn}` cannot combine pre-index `!` with post-index offset",
+          )
+        }
+        if is_post && has_off {
+          raise fail_asm(
+            line,
+            "`\{mn}` post-indexed form expects `[base], #offset` without a bracket offset",
+          )
+        }
+        let final_off : Int32 = if is_post {
+          match parse_i64_lit(ops[3]) {
+            Some(v) =>
+              match i64_to_i32_checked(v) {
+                Some(i32v) => i32v
+                None =>
+                  raise fail_asm(
+                    line,
+                    "`\{mn}` post-index offset '\{ops[3]}' exceeds 32-bit range",
+                  )
+              }
+            None =>
+              raise fail_asm(line, "invalid post-index offset '\{ops[3]}'")
+          }
+        } else {
+          off
+        }
+        if !@bounds.is_valid_a64_pair_off(final_off) {
+          raise fail_asm(
+            line,
+            "`\{mn}` offset \{final_off} must be 8-byte aligned in -512..504",
+          )
+        }
+        let meth = @elab.Ident::raw(
+          if mn == "stp" && pre_idx && !is_post {
+            "stp_pre"
+          } else if mn == "ldp" && is_post && !pre_idx {
+            "ldp_post"
+          } else if !pre_idx && !is_post {
+            mn
+          } else {
+            raise fail_asm(line, "unsupported `\{mn}` indexing mode")
+          },
+        )
+        let rt1_q = a64_reg(rt1)
+        let rt2_q = a64_reg(rt2)
+        let base_q = a64_reg(base)
+        stmts.push(
+          @graft.quote! { $emit_ident.$meth($rt1_q, $rt2_q, $base_q, $final_off) },
+        )
+      }
+      "fadd" | "fsub" | "fmul" | "fdiv" => {
+        if ops.length() != 3 {
+          raise fail_asm(line, "`\{mn}` expects 3 FPR operands `dd, dn, dm`")
+        }
+        let dd_q = a64_reg(parse_a64_fpr_op(ops[0], line))
+        let dn_q = a64_reg(parse_a64_fpr_op(ops[1], line))
+        let dm_q = a64_reg(parse_a64_fpr_op(ops[2], line))
+        let meth = @elab.Ident::raw(mn)
+        stmts.push(@graft.quote! { $emit_ident.$meth($dd_q, $dn_q, $dm_q) })
+      }
+      "fmadd" | "fmsub" => {
+        if ops.length() != 4 {
+          raise fail_asm(
+            line,
+            "`\{mn}` expects 4 FPR operands `dd, dn, dm, da`",
+          )
+        }
+        let dd_q = a64_reg(parse_a64_fpr_op(ops[0], line))
+        let dn_q = a64_reg(parse_a64_fpr_op(ops[1], line))
+        let dm_q = a64_reg(parse_a64_fpr_op(ops[2], line))
+        let da_q = a64_reg(parse_a64_fpr_op(ops[3], line))
+        let meth = @elab.Ident::raw(mn)
+        stmts.push(
+          @graft.quote! { $emit_ident.$meth($dd_q, $dn_q, $dm_q, $da_q) },
+        )
+      }
+      "fabs" | "fneg" | "fsqrt" | "frintn" | "frintp" | "frintm" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`\{mn}` expects 2 FPR operands `dd, dn`")
+        }
+        let dd_q = a64_reg(parse_a64_fpr_op(ops[0], line))
+        let dn_q = a64_reg(parse_a64_fpr_op(ops[1], line))
+        let meth = @elab.Ident::raw(mn)
+        stmts.push(@graft.quote! { $emit_ident.$meth($dd_q, $dn_q) })
+      }
+      "fcmp" => {
+        if ops.length() != 2 {
+          raise fail_asm(line, "`fcmp` expects 2 operands `dn, dm|#0.0`")
+        }
+        let dn_q = a64_reg(parse_a64_fpr_op(ops[0], line))
+        if ops[1] == "#0.0" || ops[1] == "0.0" {
+          stmts.push(@graft.quote! { $emit_ident.fcmp_zero($dn_q) })
+        } else {
+          let dm_q = a64_reg(parse_a64_fpr_op(ops[1], line))
+          stmts.push(@graft.quote! { $emit_ident.fcmp($dn_q, $dm_q) })
+        }
+      }
+      _ =>
+        if mn.has_prefix("b.") {
+          let cond_s = mn.clamped_view(start=2, end=mn.length()).to_owned()
+          guard parse_a64_cond(cond_s) is Some(cc) else {
+            raise fail_asm(line, "unknown branch condition '\{mn}'")
+          }
+          if ops.length() != 1 {
+            raise fail_asm(line, "`\{mn}` expects 1 label operand")
+          }
+          guard labels.get(ops[0]) is Some(lid) else {
+            raise fail_asm(line, "undefined label '\{ops[0]}' in `\{mn}`")
+          }
+          let lid : @elab.Ident = lid
+          let cc_id = @elab.Ident::pkg(A64_PKG, cc)
+          stmts.push(@graft.quote! { $emit_ident.b_cond($cc_id, $lid) })
+        } else {
+          raise fail_asm(line, "unknown AArch64 mnemonic '\{mn}'")
+        }
+    }
+  }
+  check_all_splices_used(splices, used_splices)
+  finish_asm_block(
+    A64_PKG,
+    emit_ident,
+    target_emitter,
+    label_idents,
+    stmts,
+    "a64",
+  )
+}

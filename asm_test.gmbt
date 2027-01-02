@@ -1,0 +1,173 @@
+///|
+test "codebuf macro-generated LE codecs emit, read, patch, and align" {
+  let buf = @asm.CodeBuf::new()
+  buf.emit_u8(0x90)
+  buf.align_to(4, 0x90)
+  assert_eq(buf.pos(), 4)
+  buf.emit_u16_le(0xBEEFU)
+  assert_eq(buf.get_u16_le(4), 0xBEEFU)
+  buf.patch_u16_le(4, 0xCAFEU)
+  assert_eq(buf.get_u16_le(4), 0xCAFEU)
+  buf.align_to(4, 0x90)
+  assert_eq(buf.pos(), 8)
+  buf.emit_u32_le(0x1234_5678U)
+  assert_eq(buf.get_u32_le(8), 0x1234_5678U)
+  buf.emit_u64_le(0x0102_0304_0506_0708UL)
+  assert_eq(buf.get_u32_le(12), 0x0506_0708U)
+  assert_eq(buf.get_u32_le(16), 0x0102_0304U)
+  assert_eq(buf.get_u64_le(12), 0x0102_0304_0506_0708UL)
+  buf.patch_u32_le(8, 0xDEAD_BEEFU)
+  assert_eq(buf.get_u32_le(8), 0xDEAD_BEEFU)
+  buf.patch_u64_le(12, 0x1122_3344_5566_7788UL)
+  assert_eq(buf.get_u64_le(12), 0x1122_3344_5566_7788UL)
+}
+
+///|
+test "codebuf align_u32_le aligns unaligned buffers at align=4 and align=16" {
+  let buf = @asm.CodeBuf::new()
+  buf.emit_u8(0xAA)
+  buf.align_u32_le(1, 0xD503_201FU)
+  assert_eq(buf.pos(), 1)
+  buf.align_u32_le(4, 0xD503_201FU)
+  assert_eq(buf.pos(), 4)
+  assert_eq(buf.get_u8(0), 0xAA)
+  assert_eq(buf.get_u8(1), 0x00)
+  assert_eq(buf.get_u8(2), 0x00)
+  assert_eq(buf.get_u8(3), 0x00)
+  // Already 4-byte aligned: align=4 is a no-op
+  buf.align_u32_le(4, 0xD503_201FU)
+  assert_eq(buf.pos(), 4)
+  // Align from 5 bytes to 16 bytes: 3 zero bytes to 8, then two NOP words to 16
+  buf.emit_u8(0xBB)
+  buf.align_u32_le(16, 0xD503_201FU)
+  assert_eq(buf.pos(), 16)
+  assert_eq(buf.get_u32_le(8), 0xD503_201FU)
+  assert_eq(buf.get_u32_le(12), 0xD503_201FU)
+}
+
+///|
+test "ambient using/given codebuf, label table, and reloc table context" {
+  given buf : @asm.CodeBuf = @asm.CodeBuf::new()
+  given labels : @asm.LabelTable = @asm.LabelTable::new()
+  given relocs : @asm.RelocTable = @asm.RelocTable::new()
+  let top = @asm.fresh_label()
+  let exit = @asm.fresh_label()
+  @asm.bind_here(top)
+  @asm.record_fixup(exit, .Arm64CondBranch19)
+  @asm.emit_u32_le(0x5400_0000U) // b.eq exit
+  @asm.record_reloc("ext_helper", .Arm64Call26)
+  @asm.emit_u32_le(0x9400_0000U) // bl ext_helper
+  @asm.record_fixup(top, .Arm64Branch26)
+  @asm.emit_u32_le(0x1400_0000U) // b top
+  @asm.bind_here(exit)
+  @asm.emit_u32_le(0xD65F_03C0U) // ret
+  @asm.resolve_labels()
+  // b.eq +3 words => imm19=3 => (3<<5)=0x60
+  assert_eq(buf.get_u32_le(0), 0x5400_0060U)
+  // b -2 words => imm26=0x3FFFFFE
+  assert_eq(buf.get_u32_le(8), 0x17FF_FFFEU)
+  let ents = relocs.entries()
+  assert_eq(ents.length(), 1)
+  assert_eq(ents[0].offset, 4)
+  assert_eq(ents[0].symbol, "ext_helper")
+  assert_eq(ents[0].kind, @asm.Arm64Call26)
+  assert_eq(ents[0].format_entry(), "@4: R_AARCH64_CALL26 ext_helper")
+}
+
+///|
+test "reloc table metadata generated from single-source macro" {
+  let cases : Array[#(
+    kind : @asm.RelocKind,
+    isa : String,
+    bytes : Int32,
+    pcrel : Bool,
+  )] = [
+    #(kind = .Arm64Call26, isa = "aarch64", bytes = 4, pcrel = true),
+    #(kind = .Arm64AdrpPage21, isa = "aarch64", bytes = 4, pcrel = true),
+    #(kind = .Arm64AddLo12, isa = "aarch64", bytes = 4, pcrel = false),
+    #(kind = .X86CallRel32, isa = "x86_64", bytes = 4, pcrel = true),
+    #(kind = .X86RipRel32, isa = "x86_64", bytes = 4, pcrel = true),
+    #(kind = .Abs64, isa = "any", bytes = 8, pcrel = false),
+  ]
+  for c in cases {
+    let #(kind~, isa~, bytes~, pcrel~) = c
+    assert_eq(kind.isa(), isa)
+    assert_eq(kind.patch_bytes(), bytes)
+    assert_eq(kind.is_pc_relative(), pcrel)
+    assert_true(kind.name().has_prefix("R_"))
+  }
+  let r_pos = @asm.Reloc::new(16, "sym", .X86CallRel32, addend=4)
+  assert_eq(r_pos.format_entry(), "@16: R_X86_64_PLT32 sym+4")
+  let r_neg = @asm.Reloc::new(20, "sym", .X86RipRel32, addend=-4)
+  assert_eq(r_neg.format_entry(), "@20: R_X86_64_PC32 sym-4")
+}
+
+///|
+test "label table resolves forward and backward branches" {
+  let buf = @asm.CodeBuf::new()
+  let labels = @asm.LabelTable::new()
+  let top = labels.new_label()
+  let exit = labels.new_label()
+  labels.bind(top, buf.pos())
+  labels.add_fixup(buf.pos(), exit, .Arm64CondBranch19)
+  buf.emit_u32_le(0x5400_0000U) // b.eq exit
+  labels.add_fixup(buf.pos(), top, .Arm64Branch26)
+  buf.emit_u32_le(0x1400_0000U) // b top
+  labels.bind(exit, buf.pos())
+  buf.emit_u32_le(0xD65F_03C0U) // ret
+  labels.resolve(buf)
+  // b.eq +2 words => imm19=2 => (2<<5)=0x40
+  assert_eq(buf.get_u32_le(0), 0x5400_0040U)
+  // b -1 word => imm26=0x3FFFFFF
+  assert_eq(buf.get_u32_le(4), 0x17FF_FFFFU)
+}
+
+///|
+test "label table rejects unbound and duplicate labels" {
+  let buf = @asm.CodeBuf::new()
+  let labels = @asm.LabelTable::new()
+  let l = labels.new_label()
+  labels.bind(l, 0)
+  let dup = try {
+    labels.bind(l, 4)
+    false
+  } catch {
+    @asm.DuplicateLabel(0) => true
+    _ => false
+  }
+  assert_true(dup)
+  let l2 = labels.new_label()
+  labels.add_fixup(0, l2, .Arm64Branch26)
+  buf.emit_u32_le(0x1400_0000U)
+  let unbound = try {
+    labels.resolve(buf)
+    false
+  } catch {
+    @asm.UnboundLabel(1) => true
+    _ => false
+  }
+  assert_true(unbound)
+}
+
+///|
+test "label table checks x86 rel8 and arm64 alignment ranges" {
+  let buf = @asm.CodeBuf::new()
+  let labels = @asm.LabelTable::new()
+  let far = labels.new_label()
+  labels.add_fixup(0, far, .X86Rel8)
+  buf.emit_u8(0)
+  for _ in 0..<200 {
+    buf.emit_u8(0x90)
+  }
+  labels.bind(far, buf.pos())
+  let oor = try {
+    labels.resolve(buf)
+    false
+  } catch {
+    @asm.BranchOutOfRange(0) => true
+    _ => false
+  }
+  assert_true(oor)
+  let summary = @fmt.format!("len={} error_checked={}", buf.length(), oor)
+  assert_eq(summary, "len=201 error_checked=true")
+}

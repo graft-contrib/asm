@@ -1,0 +1,459 @@
+///|
+test "dsl: width-checked AArch64 registers and using/given ambient emitter" {
+  let code = {
+    given e : @aarch64.Emitter = @aarch64.Emitter::new()
+    @dsl.a64_alloc_frame16()
+    @dsl.a64_add64(@dsl.x0, @dsl.x1, @dsl.x2)
+    @dsl.a64_lsl64(@dsl.x0, @dsl.x0, 3)
+    let w0 = @dsl.trunc64_to_32(@dsl.x0)
+    @dsl.a64_add32(w0, @dsl.w1, @dsl.w2)
+    @dsl.a64_lsl32(w0, w0, 5)
+    @dsl.a64_free_frame16()
+    @dsl.a64_ret()
+    @dsl.a64_finish()
+  }
+  let ref_e = @aarch64.Emitter::new()
+  ref_e.sub_imm(@aarch64.sp, @aarch64.sp, 16)
+  ref_e.add(@aarch64.x0, @aarch64.x1, @aarch64.x2)
+  ref_e.lsl_imm(@aarch64.x0, @aarch64.x0, 3)
+  ref_e.add_w(@aarch64.x0, @aarch64.x1, @aarch64.x2)
+  ref_e.lsl_w_imm(@aarch64.x0, @aarch64.x0, 5)
+  ref_e.add_imm(@aarch64.sp, @aarch64.sp, 16)
+  ref_e.ret()
+  assert_eq(code, ref_e.finish())
+  assert_eq(@dsl.width_bits[@dsl.W32](), 32)
+  assert_eq(@dsl.width_bits[@dsl.W64](), 64)
+  assert_eq(@dsl.width_bytes[@dsl.W32](), 4)
+  assert_eq(@dsl.width_bytes[@dsl.W64](), 8)
+  let insns : Array[#(
+    isa : String,
+    offset : Int32,
+    size : Int32,
+    text : String,
+  )] = @dsl.decode_unit_insns[@aarch64.Emitter](code)
+  assert_eq(insns.length(), 7)
+  let first_insn : #(
+    isa : String,
+    offset : Int32,
+    size : Int32,
+    text : String,
+  ) = insns[0]
+  assert_eq(first_insn.offset, 0)
+  assert_eq(first_insn.text, "sub sp, sp, #16")
+  let d = @aarch64.disasm_bytes(code)
+  assert_true(d.contains("sub sp, sp, #16"))
+  assert_true(d.contains("add x0, x1, x2"))
+  assert_true(d.contains("lsl x0, x0, #3"))
+  assert_true(d.contains("add w0, w1, w2"))
+  assert_true(d.contains("lsl w0, w0, #5"))
+  assert_true(d.contains("add sp, sp, #16"))
+  assert_true(d.contains("ret"))
+  assert_true(!d.contains(".word"))
+}
+
+///|
+test "dsl: width-checked x86_64 registers, SIB safety, and using/given" {
+  let code = {
+    given e : @x86_64.Emitter = @x86_64.Emitter::new()
+    @dsl.x64_load_sib8(@dsl.rax, @dsl.rdi, @dsl.sib_rsi, @dsl.scale8(), 16)
+    @dsl.x64_add64(@dsl.rax, @dsl.rdi)
+    @dsl.x64_shl64(@dsl.rax, 3)
+    let eax = @dsl.trunc64_to_32(@dsl.rax)
+    @dsl.x64_add32(eax, @dsl.edi)
+    @dsl.x64_shl32(eax, 4)
+    @dsl.x64_ret()
+    @dsl.x64_finish()
+  }
+  let ref_e = @x86_64.Emitter::new()
+  ref_e.mov_rm(
+    @x86_64.rax,
+    @x86_64.BaseIndexScaleDisp(@x86_64.rdi, @x86_64.rsi, 8, 16),
+  )
+  ref_e.add_rr(@x86_64.rax, @x86_64.rdi)
+  ref_e.shl_ri(@x86_64.rax, 3)
+  ref_e.add32_rr(@x86_64.rax, @x86_64.rdi)
+  ref_e.shl32_ri(@x86_64.rax, 4)
+  ref_e.ret()
+  assert_eq(code, ref_e.finish())
+  let d = @x86_64.disasm_bytes(code)
+  assert_true(d.contains("mov rax, [rdi + rsi*8 + 16]"))
+  assert_true(d.contains("shl rax, 3"))
+  assert_true(d.contains("ret"))
+  assert_true(!d.contains("db 0x"))
+}
+
+///|
+test "plugin: @asm.a64$| inline assembly matches programmatic Emitter and disasm" {
+  let step : Int32 = 1
+  let inline_code = @asm.a64$|  movz x2, #0
+    $|loop_top:
+    $|  cmp x0, x1
+    $|  b.ge done
+    $|  add x2, x2, x0
+    $|  add x0, x0, #\{step}
+    $|  b loop_top
+    $|done:
+    $|  mov x0, x2
+    $|  ret
+  // Must match ambient @dsl emitter byte-for-byte.
+  let dsl_code = {
+    given e : @aarch64.Emitter = @aarch64.Emitter::new()
+    let top = @dsl.a64_label()
+    let done = @dsl.a64_label()
+    @dsl.a64_mov_imm64(@dsl.x2, 0L)
+    @dsl.a64_bind(top)
+    @dsl.a64_cmp64(@dsl.x0, @dsl.x1)
+    @dsl.a64_b_cond(@aarch64.Ge, done)
+    @dsl.a64_add64(@dsl.x2, @dsl.x2, @dsl.x0)
+    @dsl.a64_add_imm(@dsl.x0, @dsl.x0, 1)
+    @dsl.a64_b(top)
+    @dsl.a64_bind(done)
+    @dsl.a64_mov64(@dsl.x0, @dsl.x2)
+    @dsl.a64_ret()
+    @dsl.a64_finish()
+  }
+  assert_eq(inline_code, dsl_code)
+  let text = @aarch64.disasm_bytes(inline_code)
+  assert_true(text.contains("movz x2, #0x00000000"))
+  assert_true(text.contains("cmp x0, x1"))
+  assert_true(text.contains("b.ge #24"))
+  assert_true(text.contains("add x2, x2, x0"))
+  assert_true(text.contains("add x0, x0, #1"))
+  assert_true(text.contains("ret"))
+  assert_true(!text.contains(".word"))
+  // Check FP instructions and `.into` existing emitter.
+  let e = @aarch64.Emitter::new()
+  @asm.a64$|  .into \{e}
+    $|  fmul d2, d0, d0
+    $|  fmadd d0, d1, d1, d2
+    $|  fsqrt d0, d0
+    $|  ret
+  let fp_code = e.finish()
+  let fp_dis = @aarch64.disasm_bytes(fp_code)
+  assert_true(fp_dis.contains("fmul d2, d0, d0"))
+  assert_true(fp_dis.contains("fmadd d0, d1, d1, d2"))
+  assert_true(fp_dis.contains("fsqrt d0, d0"))
+  assert_true(fp_dis.contains("ret"))
+}
+
+///|
+test "plugin: @asm.x64$| inline assembly matches programmatic Emitter and disasm" {
+  let step : Int32 = 1
+  let inline_code = @asm.x64$|  push rbp
+    $|  mov rbp, rsp
+    $|  mov rax, [rdi + rsi*8 + 16]
+    $|  addsd xmm0, xmm1
+    $|  sqrtsd xmm2, xmm8
+    $|loop:
+    $|  cmp rcx, 0
+    $|  je exit
+    $|  sub rcx, \{step}
+    $|  jmp loop
+    $|exit:
+    $|  pop rbp
+    $|  ret
+  let ref_e = @x86_64.Emitter::new()
+  let lp = ref_e.new_label()
+  let ex = ref_e.new_label()
+  ref_e.push(@x86_64.rbp)
+  ref_e.mov_rr(@x86_64.rbp, @x86_64.rsp)
+  ref_e.mov_rm(
+    @x86_64.rax,
+    @x86_64.BaseIndexScaleDisp(@x86_64.rdi, @x86_64.rsi, 8, 16),
+  )
+  ref_e.addsd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(1))
+  ref_e.sqrtsd(@x86_64.Xmm::from_index(2), @x86_64.Xmm::from_index(8))
+  ref_e.bind(lp)
+  ref_e.cmp_ri(@x86_64.rcx, 0)
+  ref_e.jcc(@x86_64.E, ex)
+  ref_e.sub_ri(@x86_64.rcx, 1)
+  ref_e.jmp(lp)
+  ref_e.bind(ex)
+  ref_e.pop(@x86_64.rbp)
+  ref_e.ret()
+  assert_eq(inline_code, ref_e.finish())
+  let d = @x86_64.disasm_bytes(inline_code)
+  assert_true(d.contains("push rbp"))
+  assert_true(d.contains("mov rax, [rdi + rsi*8 + 16]"))
+  assert_true(d.contains("addsd xmm0, xmm1"))
+  assert_true(d.contains("sqrtsd xmm2, xmm8"))
+  assert_true(d.contains("pop rbp"))
+  assert_true(d.contains("ret"))
+  assert_true(!d.contains("db 0x"))
+}
+
+///|
+test "dsl: const generics, width-polymorphic monomorph, Isa assoc trait, Match Types, and HKT OperandMap" {
+  // Width-polymorphic `#graft.monomorph` + `#inline match` via `const` generics
+  let e = @aarch64.Emitter::new()
+  @dsl.a64_sub_sp_const[16](e)
+  @dsl.a64_add_w[@dsl.W64](e, @dsl.a64_x[0](), @dsl.a64_x[1](), @dsl.a64_x[2]())
+  @dsl.a64_lsl_w[@dsl.W64](e, @dsl.a64_x[0](), @dsl.a64_x[0](), 3)
+  let w_dst = @dsl.trunc64_to_32(@dsl.a64_x[0]())
+  @dsl.a64_add_w[@dsl.W32](e, w_dst, @dsl.a64_w[1](), @dsl.a64_w[2]())
+  @dsl.a64_lsl_w[@dsl.W32](e, w_dst, w_dst, 5)
+  @dsl.a64_add_sp_const[16](e)
+  e.ret()
+  let code = e.finish()
+  let d = @aarch64.disasm_bytes(code)
+  assert_true(d.contains("sub sp, sp, #16"))
+  assert_true(d.contains("add x0, x1, x2"))
+  assert_true(d.contains("lsl x0, x0, #3"))
+  assert_true(d.contains("add w0, w1, w2"))
+  assert_true(d.contains("lsl w0, w0, #5"))
+  assert_true(d.contains("add sp, sp, #16"))
+  assert_true(!d.contains(".word"))
+
+  // Width-polymorphic x86-64 + const-validated SIB index & scale
+  let xe = @x86_64.Emitter::new()
+  let mem = @dsl.sib_mem8(
+    @dsl.x64_r64[7](),
+    @dsl.x64_sib_index[6](),
+    @dsl.sib_scale[8](),
+    disp=16,
+  )
+  xe.mov_rm(@dsl.x64_raw(@dsl.rax), mem)
+  @dsl.x64_add_w[@dsl.W64](xe, @dsl.rax, @dsl.rdi)
+  @dsl.x64_add_w[@dsl.W32](xe, @dsl.eax, @dsl.edi)
+  xe.ret()
+  let xd = @x86_64.disasm_bytes(xe.finish())
+  assert_true(xd.contains("mov rax, [rdi + rsi*8 + 16]"))
+  assert_true(xd.contains("ret"))
+  assert_true(!xd.contains("db 0x"))
+
+  // Monomorph ISA-polymorphic sum loop + decode_unit_insns + NamedTuple units
+  let a64_unit : #(
+    isa : String,
+    code : Bytes,
+    size : Int32,
+    relocs : Array[@dsl.RelocDesc],
+    disasm : String,
+  ) = @dsl.emit_sum_loop_a64(@dsl.x2, @dsl.x0, @dsl.x1, @dsl.x0)
+  let x64_unit : #(
+    isa : String,
+    code : Bytes,
+    size : Int32,
+    relocs : Array[@dsl.RelocDesc],
+    disasm : String,
+  ) = @dsl.emit_sum_loop_x64(@dsl.rax, @dsl.rdi, @dsl.rsi, @dsl.rax)
+  let #(isa = a_isa, code = a_code, disasm = a_dis, ..) = a64_unit
+  let #(isa = x_isa, code = x_code, disasm = x_dis, ..) = x64_unit
+  assert_eq(a_isa, "aarch64")
+  assert_eq(x_isa, "x86_64")
+  assert_true(a_dis.contains("b.ge"))
+  assert_true(a_dis.contains("add x2, x2, x0"))
+  assert_true(!a_dis.contains(".word"))
+  assert_true(x_dis.contains("jge"))
+  assert_true(x_dis.contains("add rax, rdi"))
+  assert_true(!x_dis.contains("db 0x"))
+  assert_true(@dsl.summarize_unit(a64_unit).contains("aarch64"))
+  assert_true(@dsl.summarize_unit(x64_unit).contains("x86_64"))
+  assert_eq(@dsl.decode_a64_insns(a_code).length(), 8)
+  assert_true(@dsl.decode_x64_insns(x_code).length() >= 8)
+
+  // Associated-type `Isa` specialized for both A64 and X64
+  let aff_a64 : #(
+    isa : String,
+    code : Bytes,
+    size : Int32,
+    relocs : Array[@dsl.RelocDesc],
+    disasm : String,
+  ) = @dsl.emit_affine_unit(@dsl.A64::{ }, 0U, 1U, 2U, 3U)
+  let aff_x64 : #(
+    isa : String,
+    code : Bytes,
+    size : Int32,
+    relocs : Array[@dsl.RelocDesc],
+    disasm : String,
+  ) = @dsl.emit_affine_unit(@dsl.X64::{ }, 0U, 7U, 6U, 2U)
+  assert_true(aff_a64.disasm.contains("add x0, x1, x2"))
+  assert_true(aff_a64.disasm.contains("sub x0, x0, x3"))
+  assert_true(aff_x64.disasm.contains("mov rax, rdi"))
+  assert_true(aff_x64.disasm.contains("add rax, rsi"))
+  assert_true(aff_x64.disasm.contains("sub rax, rdx"))
+
+  // Regression: dst == bias on X64 must emit `sub dst, dst` (0), not `neg; add` (-2 * sum).
+  let aff_x64_zero : #(
+    isa : String,
+    code : Bytes,
+    size : Int32,
+    relocs : Array[@dsl.RelocDesc],
+    disasm : String,
+  ) = @dsl.emit_affine_unit(@dsl.X64::{ }, 0U, 7U, 6U, 0U)
+  assert_true(aff_x64_zero.disasm.contains("mov rax, rdi"))
+  assert_true(aff_x64_zero.disasm.contains("add rax, rsi"))
+  assert_true(aff_x64_zero.disasm.contains("sub rax, rax"))
+  assert_true(!aff_x64_zero.disasm.contains("neg "))
+
+  // Relocation NamedTuple functional update
+  let r0 : #(
+    offset : Int32,
+    symbol : String,
+    kind : @asm.RelocKind,
+    addend : Int32,
+  ) = @dsl.reloc_to_desc(@asm.Reloc::new(8, "my_sym", @asm.Arm64Call26))
+  let r1 : #(
+    offset : Int32,
+    symbol : String,
+    kind : @asm.RelocKind,
+    addend : Int32,
+  ) = @dsl.with_reloc_addend(r0, 4)
+  assert_eq(r1.symbol, "my_sym")
+  assert_eq(r1.addend, 4)
+
+  // Match Types (`IsaEmitter`, `IsaGpr`, `IsaCond`, `IsaMem`)
+  let mt_a64_e : @dsl.IsaEmitter[@dsl.A64] = @aarch64.Emitter::new()
+  let mt_a64_r : @dsl.IsaGpr[@dsl.A64] = @dsl.a64_raw(@dsl.x0)
+  let mt_a64_c : @dsl.IsaCond[@dsl.A64] = @aarch64.Ge
+  let mt_a64_m : @dsl.IsaMem[@dsl.A64] = @aarch64.BaseOff(@aarch64.sp, 16)
+  mt_a64_e.ldr_addr(@aarch64.W64, mt_a64_r, mt_a64_m)
+  let mt_a64_lbl = mt_a64_e.new_label()
+  mt_a64_e.b_cond(mt_a64_c, mt_a64_lbl)
+  mt_a64_e.bind(mt_a64_lbl)
+  assert_eq(mt_a64_e.finish().length(), 8)
+  let mt_x64_e : @dsl.IsaEmitter[@dsl.X64] = @x86_64.Emitter::new()
+  let mt_x64_r : @dsl.IsaGpr[@dsl.X64] = @dsl.x64_raw(@dsl.rax)
+  let mt_x64_c : @dsl.IsaCond[@dsl.X64] = @x86_64.Ge
+  let mt_x64_m : @dsl.IsaMem[@dsl.X64] = @dsl.sib_mem8(
+    @dsl.rdi,
+    @dsl.sib_rsi,
+    @dsl.scale8(),
+    disp=16,
+  )
+  mt_x64_e.mov_rm(mt_x64_r, mt_x64_m)
+  let mt_x64_lbl = mt_x64_e.new_label()
+  mt_x64_e.jcc(mt_x64_c, mt_x64_lbl)
+  mt_x64_e.bind(mt_x64_lbl)
+  assert_true(mt_x64_e.finish().length() >= 10)
+
+  // Rank-1 HKT `OperandMap` register renaming pass
+  let vop : @dsl.TriOp[Int32] = { dst: 0, lhs: 1, rhs: 2, }
+  let pop = @dsl.rename_operands(
+    vop,
+    fn(v) {
+      match v {
+        0 => @dsl.x4
+        1 => @dsl.x5
+        _ => @dsl.x6
+      }
+    },
+  )
+  assert_eq(pop.dst, @dsl.x4)
+  assert_eq(pop.lhs, @dsl.x5)
+  assert_eq(pop.rhs, @dsl.x6)
+  let bop : @dsl.BinOp[Int32] = { dst: 0, src: 1, }
+  let pbop = @dsl.rename_operands(
+    bop,
+    fn(v) { if v == 0 { @dsl.rax } else { @dsl.rdi } },
+  )
+  assert_eq(pbop.dst, @dsl.rax)
+  assert_eq(pbop.src, @dsl.rdi)
+}
+
+///|
+test "dsl: 8/16/32/64-bit Match Types, register-class safety (Gpr vs Fp), and fluent using AsmBuf" {
+  // All 4 operand widths (`W8`, `W16`, `W32`, `W64`) + `WidthFromBits[const N]`
+  assert_eq(@dsl.width_bits[@dsl.W8](), 8)
+  assert_eq(@dsl.width_bits[@dsl.W16](), 16)
+  assert_eq(@dsl.width_bits[@dsl.W32](), 32)
+  assert_eq(@dsl.width_bits[@dsl.W64](), 64)
+  assert_eq(@dsl.width_bytes[@dsl.W8](), 1)
+  assert_eq(@dsl.width_bytes[@dsl.W16](), 2)
+  assert_eq(@dsl.width_bytes[@dsl.W32](), 4)
+  assert_eq(@dsl.width_bytes[@dsl.W64](), 8)
+  assert_eq(@dsl.isa_alu_width_bits[@dsl.A64, @dsl.W32](), 32)
+  assert_eq(@dsl.isa_alu_width_bits[@dsl.A64, @dsl.W64](), 64)
+  assert_eq(@dsl.isa_alu_width_bits[@dsl.X64, @dsl.W8](), 8)
+  assert_eq(@dsl.isa_alu_width_bits[@dsl.X64, @dsl.W16](), 16)
+  assert_eq(@dsl.isa_alu_width_bits[@dsl.X64, @dsl.W32](), 32)
+  assert_eq(@dsl.isa_alu_width_bits[@dsl.X64, @dsl.W64](), 64)
+  let r8_reg : @dsl.Reg[@dsl.X86_64, @dsl.W8] = @dsl.x64_reg_bits[1, 8]()
+  let r16_reg : @dsl.Reg[@dsl.X86_64, @dsl.W16] = @dsl.x64_reg_bits[0, 16]()
+  let r32_reg : @dsl.Reg[@dsl.X86_64, @dsl.W32] = @dsl.x64_reg_bits[0, 32]()
+  let r64_reg : @dsl.Reg[@dsl.X86_64, @dsl.W64] = @dsl.x64_reg_bits[0, 64]()
+  let _a64_alias : @dsl.Reg[@dsl.Aarch64, @dsl.W64] = @dsl.x0
+  assert_eq(r8_reg, @dsl.cl)
+  assert_eq(r16_reg, @dsl.ax)
+  assert_eq(r32_reg, @dsl.eax)
+  assert_eq(r64_reg, @dsl.rax)
+  assert_eq(@dsl.trunc32_to_8(@dsl.ecx), @dsl.cl)
+
+  // Fluent `using (buf : A64Buf)` with Fp-class-checked FP ops + `buf_add_w`
+  let a64_fp_code = {
+    given buf : @dsl.A64Buf = @dsl.a64_buf()
+    @dsl.buf_add_w[@dsl.A64, @dsl.W64](buf, @dsl.x0, @dsl.x1, @dsl.x2)
+    @dsl.a64_buf_fmul(@dsl.d2, @dsl.d0, @dsl.d0)
+    @dsl.a64_buf_fadd(@dsl.d0, @dsl.d1, @dsl.d2)
+    @dsl.a64_buf_fsqrt(@dsl.d0, @dsl.d0)
+    @dsl.a64_buf_ret()
+    @dsl.a64_buf_finish()
+  }
+  let a64_dis = @aarch64.disasm_bytes(a64_fp_code)
+  assert_true(a64_dis.contains("add x0, x1, x2"))
+  assert_true(a64_dis.contains("fmul d2, d0, d0"))
+  assert_true(a64_dis.contains("fadd d0, d1, d2"))
+  assert_true(a64_dis.contains("fsqrt d0, d0"))
+  assert_true(a64_dis.contains("ret"))
+
+  // Fluent `using (buf : X64Buf)` with `W8` `movzx`, `buf_add_w`, and `Fp` class XMM ops
+  let x64_fp_code = {
+    given buf : @dsl.X64Buf = @dsl.x64_buf()
+    @dsl.buf_add_w[@dsl.X64, @dsl.W64](buf, @dsl.rax, @dsl.rdi, @dsl.rsi)
+    @dsl.x64_buf_movzx8(@dsl.rax, r8_reg)
+    @dsl.x64_buf_fmul(@dsl.xmm2, @dsl.xmm0, @dsl.xmm0)
+    @dsl.x64_buf_fadd(@dsl.xmm0, @dsl.xmm1, @dsl.xmm2)
+    @dsl.x64_buf_fsqrt(@dsl.xmm0, @dsl.xmm0)
+    @dsl.x64_buf_ret()
+    @dsl.x64_buf_finish()
+  }
+  let x64_dis = @x86_64.disasm_bytes(x64_fp_code)
+  assert_true(x64_dis.contains("add rax, rsi"))
+  assert_true(x64_dis.contains("movzx rax, cl"))
+  assert_true(x64_dis.contains("mulsd xmm2, xmm0"))
+  assert_true(x64_dis.contains("addsd xmm0, xmm2"))
+  assert_true(x64_dis.contains("sqrtsd xmm0, xmm0"))
+  assert_true(x64_dis.contains("ret"))
+  assert_true(!x64_dis.contains("db 0x"))
+
+  // `IsaFp`, `IsaInst`, and `Isa` associated types (`isa_nop_inst`, `isa_typed_reg64`)
+  let a64_nop : @dsl.IsaInst[@dsl.A64] = @dsl.isa_nop_inst(@dsl.A64::{ })
+  let x64_nop : @dsl.IsaInst[@dsl.X64] = @dsl.isa_nop_inst(@dsl.X64::{ })
+  assert_eq(a64_nop, 0xD503_201FU)
+  assert_eq(x64_nop, Bytes::from_array([0x90]))
+  let fp_a : @dsl.IsaFp[@dsl.A64] = @dsl.a64_fp_raw(@dsl.d0)
+  let fp_x : @dsl.IsaFp[@dsl.X64] = @dsl.x64_fp_raw(@dsl.xmm0)
+  assert_eq(fp_a.name(), "d0")
+  assert_eq(fp_x.name(), "xmm0")
+  assert_eq(@dsl.isa_typed_reg64(@dsl.A64::{ }, 3U), @dsl.x3)
+  assert_eq(@dsl.isa_typed_reg64(@dsl.X64::{ }, 7U), @dsl.rdi)
+}
+
+///|
+test "dsl: x64 commutative 3-address ops preserve rhs when dst == rhs && dst != lhs" {
+  let code = {
+    given buf : @dsl.X64Buf = @dsl.x64_buf()
+    // 64-bit integer: rax = rdi + rax => must emit `add rax, rdi` (not mov rax, rdi; add rax, rax).
+    @dsl.buf_add_w[@dsl.X64, @dsl.W64](buf, @dsl.rax, @dsl.rdi, @dsl.rax)
+    // 32-bit integer: eax = edi + eax => must emit `add eax, edi`
+    @dsl.buf_add_w[@dsl.X64, @dsl.W32](buf, @dsl.eax, @dsl.edi, @dsl.eax)
+    // Scalar double fadd: xmm0 = xmm1 + xmm0 => must emit `addsd xmm0, xmm1`
+    @dsl.x64_buf_fadd(@dsl.xmm0, @dsl.xmm1, @dsl.xmm0)
+    // Scalar double fmul: xmm0 = xmm2 * xmm0 => must emit `mulsd xmm0, xmm2`
+    @dsl.x64_buf_fmul(@dsl.xmm0, @dsl.xmm2, @dsl.xmm0)
+    @dsl.x64_buf_ret()
+    @dsl.x64_buf_finish()
+  }
+  let ref_e = @x86_64.Emitter::new()
+  ref_e.add_rr(@x86_64.rax, @x86_64.rdi)
+  ref_e.add32_rr(@x86_64.rax, @x86_64.rdi)
+  ref_e.addsd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(1))
+  ref_e.mulsd(@x86_64.Xmm::from_index(0), @x86_64.Xmm::from_index(2))
+  ref_e.ret()
+  assert_eq(code, ref_e.finish())
+  let d = @x86_64.disasm_bytes(code)
+  assert_true(d.contains("add rax, rdi"))
+  assert_true(d.contains("addsd xmm0, xmm1"))
+  assert_true(d.contains("mulsd xmm0, xmm2"))
+  assert_true(!d.contains("mov rax, rdi"))
+  assert_true(!d.contains("movsd"))
+}

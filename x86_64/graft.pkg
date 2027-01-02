@@ -1,0 +1,6 @@
+mbt_compat = "strict"
+
+uses {
+  "graft-contrib/asm/internal/macros" @isa_gen,
+  "graft-lang/x/fmt/plugin" @fmt,
+}

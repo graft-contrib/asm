@@ -1,0 +1,973 @@
+///|
+fn check_register_disasm(
+  seen_disasm : Array[#(name : String, mask : UInt32, opcode : UInt32)],
+  method_name : String,
+  fixed_mask : UInt32,
+  opcode : UInt32,
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  for prev in seen_disasm {
+    let shared_mask = prev.mask & fixed_mask
+    if (prev.opcode & shared_mask) == (opcode & shared_mask) {
+      raise fail_isa(
+        "@isa_gen.a64_table! disasm collision between '\{method_name}' and '\{prev.name}' at \{fmt_u32_hex(opcode)}",
+        span,
+      )
+    }
+  }
+  seen_disasm.push(#(name = method_name, mask = fixed_mask, opcode = opcode))
+}
+
+///|
+fn build_a64_disasm_arm(
+  mask : UInt32,
+  opcode : UInt32,
+  body : @elab.Quote,
+) -> @elab.Quote {
+  @graft.quote! {
+    if (word & $mask) == $opcode {
+      return Some($body)
+    }
+  }
+}
+
+///|
+/// Declarative single-source AArch64 ISA instruction table macro.
+///
+/// For every instruction entry, validates at compile time:
+/// - Fixed opcode bits have zero overlap with any operand bitfield mask.
+/// - No duplicate `Emitter` method names.
+/// - No colliding `(fixed_mask, opcode)` patterns among generated disasm arms.
+///
+/// Emits both `pub fn Emitter::<method>(...)` encoders AND a unified
+/// `fn disasm_table_word(word, rd, rn, rm, ra) -> String?` decoder.
+#graft.decl_elab("a64_table")
+pub fn elab_a64_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "a64_table")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa(
+      "@isa_gen.a64_table! requires at least one instruction entry",
+      span,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  let disasm_arms : Array[@elab.Quote] = []
+  let seen_methods : Map[String, Bool] = Map([])
+  let seen_disasm : Array[#(name : String, mask : UInt32, opcode : UInt32)] = []
+  let mut disasm_fn_name = "disasm_table_word"
+  let mut start_idx = 0
+  if split_colon(entries[0]) is Some(#(head = hkind, tail = hrhs)) &&
+    hkind == "disasm_fn" {
+    let fname = hrhs.trim().to_owned()
+    if fname.is_empty() {
+      raise fail_isa(
+        "@isa_gen.a64_table! `disasm_fn:` header requires a function name",
+        span,
+      )
+    }
+    disasm_fn_name = fname
+    start_idx = 1
+  }
+  if start_idx >= entries.length() {
+    raise fail_isa(
+      "@isa_gen.a64_table! requires at least one instruction entry",
+      span,
+    )
+  }
+  for idx in start_idx..<entries.length() {
+    let entry = entries[idx]
+    guard split_colon(entry) is Some(#(head = form, tail = rhs)) else {
+      raise fail_isa(
+        "@isa_gen.a64_table! missing ':' in entry '\{entry}'",
+        span,
+      )
+    }
+    let args = split_csv(rhs)
+    if args.length() < 3 {
+      raise fail_isa(
+        "@isa_gen.a64_table! entry '\{entry}' requires at least `method, mnemonic, opcode`",
+        span,
+      )
+    }
+    let method_name = args[0]
+    let mnemonic = args[1]
+    guard parse_u32_lit(args[2]) is Some(opcode) else {
+      raise fail_isa(
+        "@isa_gen.a64_table! invalid opcode literal '\{args[2]}' for '\{method_name}'",
+        span,
+      )
+    }
+    if seen_methods.get(method_name) is Some(_) {
+      raise fail_isa(
+        "@isa_gen.a64_table! duplicate Emitter method '\{method_name}'",
+        span,
+      )
+    }
+    seen_methods[method_name] = true
+    let op_hex = fmt_u32_hex(opcode)
+    let meth_id = raw_id(method_name)
+    let meth_lit = @elab.Lit::str(method_name)
+    let asm_err = asm_id("AsmError")
+    let inv_imm = asm_id("InvalidImmediate")
+    match form {
+      "gpr3_x" | "gpr3_w" => {
+        let field_mask = 0x001F_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps operand bits \{fmt_u32_hex(ov)}",
+            span,
+            note="gpr3 operand mask is 0x001F_03FFU (rm[20:16], rn[9:5], rd[4:0])",
+          )
+        }
+        let op_tag = @elab.Lit::str(
+          if args.length() >= 4 { args[3] } else { method_name },
+        )
+        let emit_disasm = if args.length() >= 5 {
+          args[4] != "nodisasm"
+        } else {
+          true
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rd : Gpr,
+              rn : Gpr,
+              rm : Gpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rd, $op_tag)
+              check_no_sp(rn, $op_tag)
+              check_no_sp(rm, $op_tag)
+              self.emit_word(
+                $opcode | (rm.code() << 16) | (rn.code() << 5) | rd.code(),
+              )
+            }
+          },
+        )
+        if emit_disasm {
+          check_register_disasm(
+            seen_disasm,
+            method_name,
+            0xFFE0_FC00U,
+            opcode,
+            span,
+          )
+          let rfn = raw_id(if form == "gpr3_w" { "wname" } else { "xname" })
+          let mn_lit = @elab.Lit::str("\{mnemonic} ")
+          disasm_arms.push(
+            build_a64_disasm_arm(
+              0xFFE0_FC00U,
+              opcode,
+              @graft.quote! { $mn_lit + $rfn(rd) + ", " + $rfn(rn) + ", " + $rfn(rm) },
+            ),
+          )
+        }
+      }
+      "gpr2_x" => {
+        let field_mask = 0x0000_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps operand bits \{fmt_u32_hex(ov)}",
+            span,
+            note="gpr2 operand mask is 0x0000_03FFU (rn[9:5], rd[4:0])",
+          )
+        }
+        let op_tag = @elab.Lit::str(
+          if args.length() >= 4 { args[3] } else { method_name },
+        )
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rd : Gpr,
+              rn : Gpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rd, $op_tag)
+              check_no_sp(rn, $op_tag)
+              self.emit_word($opcode | (rn.code() << 5) | rd.code())
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFFF_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFFF_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + xname(rd) + ", " + xname(rn) },
+          ),
+        )
+      }
+      "gpr4_x" => {
+        let field_mask = 0x001F_7FFFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps operand bits \{fmt_u32_hex(ov)}",
+            span,
+            note="gpr4 operand mask is 0x001F_7FFFU (rm[20:16], ra[14:10], rn[9:5], rd[4:0])",
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rd : Gpr,
+              rn : Gpr,
+              rm : Gpr,
+              ra : Gpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rd, $meth_lit)
+              check_no_sp(rn, $meth_lit)
+              check_no_sp(rm, $meth_lit)
+              check_no_sp(ra, $meth_lit)
+              self.emit_word(
+                $opcode |
+                (rm.code() << 16) |
+                (ra.code() << 10) |
+                (rn.code() << 5) |
+                rd.code(),
+              )
+            }
+          },
+        )
+      }
+      "fpr3" => {
+        let field_mask = 0x001F_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps FPR operand bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, dd : Fpr, dn : Fpr, dm : Fpr) -> Unit {
+              self.emit_word(
+                $opcode | (dm.code() << 16) | (dn.code() << 5) | dd.code(),
+              )
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFE0_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFE0_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + dname(rd) + ", " + dname(rn) + ", " + dname(rm) },
+          ),
+        )
+      }
+      "fpr4" => {
+        let field_mask = 0x001F_7FFFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps FPR4 operand bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              dd : Fpr,
+              dn : Fpr,
+              dm : Fpr,
+              da : Fpr,
+            ) -> Unit {
+              self.emit_word(
+                $opcode |
+                (dm.code() << 16) |
+                (da.code() << 10) |
+                (dn.code() << 5) |
+                dd.code(),
+              )
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFE0_8000U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFE0_8000U,
+            opcode,
+            @graft.quote! { $mn_lit + dname(rd) + ", " + dname(rn) + ", " + dname(rm) + ", " + dname(ra) },
+          ),
+        )
+      }
+      "fpr2" => {
+        let field_mask = 0x0000_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps FPR2 operand bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, dd : Fpr, dn : Fpr) -> Unit {
+              self.emit_word($opcode | (dn.code() << 5) | dd.code())
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFFF_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFFF_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + dname(rd) + ", " + dname(rn) },
+          ),
+        )
+      }
+      "fpr_from_gpr" => {
+        let field_mask = 0x0000_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps operand bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        let op_tag = @elab.Lit::str(
+          if args.length() >= 4 { args[3] } else { method_name },
+        )
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              dd : Fpr,
+              xn : Gpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp(xn, $op_tag)
+              self.emit_word($opcode | (xn.code() << 5) | dd.code())
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFFF_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFFF_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + dname(rd) + ", " + xname(rn) },
+          ),
+        )
+      }
+      "gpr_from_fpr" => {
+        let field_mask = 0x0000_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps operand bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        let op_tag = @elab.Lit::str(
+          if args.length() >= 4 { args[3] } else { method_name },
+        )
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              xd : Gpr,
+              dn : Fpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp(xd, $op_tag)
+              self.emit_word($opcode | (dn.code() << 5) | xd.code())
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFFF_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFFF_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + xname(rd) + ", " + dname(rn) },
+          ),
+        )
+      }
+      "neon3_16b" => {
+        let field_mask = 0x001F_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps NEON operand bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              vd : VReg,
+              vn : VReg,
+              vm : VReg,
+            ) -> Unit {
+              self.emit_word(
+                $opcode | (vm.code() << 16) | (vn.code() << 5) | vd.code(),
+              )
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFE0_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} v")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFE0_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + rd.to_string() + ".16b, v" + rn.to_string() + ".16b, v" + rm.to_string() + ".16b" },
+          ),
+        )
+      }
+      "mov_wide" => {
+        let field_mask = 0x007F_FFFFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps mov_wide bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        let hw_msg = @elab.Lit::str("\{method_name} hw out of range 0..3")
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rd : Gpr,
+              imm16 : UInt32,
+              hw~ : Int32 = 0,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rd, $meth_lit)
+              if hw < 0 || hw > 3 {
+                raise $inv_imm($hw_msg)
+              }
+              self.emit_word(
+                $opcode |
+                (hw.reinterpret_as_uint() << 21) |
+                ((imm16 & 0xFFFFU) << 5) |
+                rd.code(),
+              )
+            }
+          },
+        )
+      }
+      "bitfield" => {
+        let field_mask = 0x003F_FFFFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps bitfield bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        if args.length() != 4 {
+          raise fail_isa(
+            "@isa_gen.a64_table! bitfield '\{method_name}' expects `method, mnemonic, opcode, max_bits(32|64)`",
+            span,
+          )
+        }
+        guard parse_u32_lit(args[3]) is Some(max_bits) &&
+          (max_bits == 32U || max_bits == 64U) else {
+          raise fail_isa(
+            "@isa_gen.a64_table! bitfield '\{method_name}' max_bits must be 32 or 64",
+            span,
+          )
+        }
+        let max_bits_i : Int32 = max_bits.reinterpret_as_int()
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rd : Gpr,
+              rn : Gpr,
+              lsb : Int32,
+              width : Int32,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rd, $meth_lit)
+              check_no_sp(rn, $meth_lit)
+              check_bitfield(lsb, width, $max_bits_i)
+              let immr = lsb.reinterpret_as_uint()
+              let imms = (lsb + width - 1).reinterpret_as_uint()
+              self.emit_word(
+                $opcode | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code(),
+              )
+            }
+          },
+        )
+      }
+      "mem_simm9" => {
+        let field_mask = 0x001F_F3FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps simm9 bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rt : Gpr,
+              rn : Gpr,
+              simm9 : Int32,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rt, $meth_lit)
+              check_no_xzr(rn, $meth_lit)
+              let imm = check_simm9(simm9, $meth_lit)
+              self.emit_word($opcode | (imm << 12) | (rn.code() << 5) | rt.code())
+            }
+          },
+        )
+      }
+      "mem_pair_x" | "mem_pair_d" => {
+        let field_mask = 0x003F_FFFFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps pair mem bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        if form == "mem_pair_x" {
+          items.push(
+            @graft.quote! {
+              pub fn Emitter::$meth_id(
+                self : Emitter,
+                rt1 : Gpr,
+                rt2 : Gpr,
+                rn : Gpr,
+                offset : Int32,
+              ) -> Unit raise $asm_err {
+                check_no_sp(rt1, $meth_lit)
+                check_no_sp(rt2, $meth_lit)
+                check_no_xzr(rn, $meth_lit)
+                let imm7 = encode_pair_imm7(offset, $meth_lit)
+                self.emit_word(
+                  $opcode | imm7 | (rt2.code() << 10) | (rn.code() << 5) | rt1.code(),
+                )
+              }
+            },
+          )
+        } else {
+          items.push(
+            @graft.quote! {
+              pub fn Emitter::$meth_id(
+                self : Emitter,
+                dt1 : Fpr,
+                dt2 : Fpr,
+                rn : Gpr,
+                offset : Int32,
+              ) -> Unit raise $asm_err {
+                check_no_xzr(rn, $meth_lit)
+                let imm7 = encode_pair_imm7(offset, $meth_lit)
+                self.emit_word(
+                  $opcode | imm7 | (dt2.code() << 10) | (rn.code() << 5) | dt1.code(),
+                )
+              }
+            },
+          )
+        }
+      }
+      "mem_uimm12" => {
+        let field_mask = 0x003F_FFFFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps uimm12 bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        if args.length() != 5 {
+          raise fail_isa(
+            "@isa_gen.a64_table! mem_uimm12 '\{method_name}' expects `method, mnemonic, opcode, scale_shift(0..4), reg_kind(x|w|q)`",
+            span,
+          )
+        }
+        guard parse_u32_lit(args[3]) is Some(scale_u) && scale_u <= 4U else {
+          raise fail_isa(
+            "@isa_gen.a64_table! mem_uimm12 '\{method_name}' invalid scale_shift '\{args[3]}'",
+            span,
+          )
+        }
+        let scale : Int32 = scale_u.reinterpret_as_int()
+        let align_mask : Int32 = (1 << scale) - 1
+        let max_off : Int32 = 4095 << scale
+        let rkind = args[4]
+        let is_q = rkind == "q"
+        let rt_ty = raw_id(if is_q { "VReg" } else { "Gpr" })
+        let rt_param = raw_id(if is_q { "vt" } else { "rt" })
+        let off_msg = @elab.Lit::str("\{method_name} offset out of range")
+        let checks : Array[@elab.Quote] = []
+        if !is_q {
+          checks.push(@graft.quote! { check_no_sp(rt, $meth_lit) })
+        }
+        checks.push(@graft.quote! { check_no_xzr(rn, $meth_lit) })
+        let range_cond : @elab.Quote = if scale != 0 {
+          @graft.quote! { offset < 0 || (offset & $align_mask) != 0 || offset > $max_off }
+        } else {
+          @graft.quote! { offset < 0 || offset > $max_off }
+        }
+        let imm12_expr : @elab.Quote = if scale == 0 {
+          @graft.quote! { offset.reinterpret_as_uint() }
+        } else {
+          @graft.quote! { (offset >> $scale).reinterpret_as_uint() }
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              $rt_param : $rt_ty,
+              rn : Gpr,
+              offset : Int32,
+            ) -> Unit raise $asm_err {
+              $*(checks, "\n  ")
+              if $range_cond {
+                raise $inv_imm($off_msg)
+              }
+              let imm12 = $imm12_expr
+              self.emit_word($opcode | (imm12 << 10) | (rn.code() << 5) | $rt_param.code())
+            }
+          },
+        )
+      }
+      "mem_reg_idx" => {
+        let field_mask = 0x001F_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps reg-idx mem bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        if args.length() != 5 {
+          raise fail_isa(
+            "@isa_gen.a64_table! mem_reg_idx '\{method_name}' expects `method, mnemonic, opcode, reg_kind(x|w|d), lsl_suffix`",
+            span,
+          )
+        }
+        let rkind = args[3]
+        let lsl_suf = args[4]
+        let is_d = rkind == "d"
+        let rt_ty = raw_id(if is_d { "Fpr" } else { "Gpr" })
+        let rt_param = raw_id(if is_d { "dt" } else { "rt" })
+        let checks : Array[@elab.Quote] = []
+        if !is_d {
+          checks.push(@graft.quote! { check_no_sp(rt, $meth_lit) })
+        }
+        checks.push(@graft.quote! { check_no_xzr(rn, $meth_lit) })
+        checks.push(@graft.quote! { check_no_sp(rm, $meth_lit) })
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              $rt_param : $rt_ty,
+              rn : Gpr,
+              rm : Gpr,
+            ) -> Unit raise $asm_err {
+              $*(checks, "\n  ")
+              self.emit_word(
+                $opcode | (rm.code() << 16) | (rn.code() << 5) | $rt_param.code(),
+              )
+            }
+          },
+        )
+        let rfn = raw_id(
+          if is_d {
+            "dname"
+          } else if rkind == "w" { "wname" } else { "xname" },
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        let tail_lit = @elab.Lit::str(
+          if lsl_suf == "none" { "]" } else { ", \{lsl_suf}]" },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFE0_FC00U,
+          opcode,
+          span,
+        )
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFE0_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + $rfn(rd) + ", [" + spname(rn) + ", " + xname(rm) + $tail_lit },
+          ),
+        )
+      }
+      "atomic2" => {
+        let field_mask = 0x0000_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps atomic2 bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              rt : Gpr,
+              rn : Gpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp(rt, $meth_lit)
+              check_no_xzr(rn, $meth_lit)
+              self.emit_word($opcode | (rn.code() << 5) | rt.code())
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFFF_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFFF_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + xname(rd) + ", [" + spname(rn) + "]" },
+          ),
+        )
+      }
+      "atomic3" => {
+        let field_mask = 0x001F_03FFU
+        if check_mask_disjoint(opcode, field_mask) is Some(ov) {
+          raise fail_isa(
+            "@isa_gen.a64_table! '\{method_name}' opcode \{op_hex} overlaps atomic3 bits \{fmt_u32_hex(ov)}",
+            span,
+          )
+        }
+        let rs_kind = if args.length() >= 4 { args[3] } else { "x" }
+        let rs_param = raw_id(if rs_kind == "w" { "ws" } else { "rs" })
+        let rs_fn = raw_id(if rs_kind == "w" { "wname" } else { "xname" })
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(
+              self : Emitter,
+              $rs_param : Gpr,
+              rt : Gpr,
+              rn : Gpr,
+            ) -> Unit raise $asm_err {
+              check_no_sp($rs_param, $meth_lit)
+              check_no_sp(rt, $meth_lit)
+              check_no_xzr(rn, $meth_lit)
+              self.emit_word(
+                $opcode | ($rs_param.code() << 16) | (rn.code() << 5) | rt.code(),
+              )
+            }
+          },
+        )
+        check_register_disasm(
+          seen_disasm,
+          method_name,
+          0xFFE0_FC00U,
+          opcode,
+          span,
+        )
+        let mn_lit = @elab.Lit::str("\{mnemonic} ")
+        disasm_arms.push(
+          build_a64_disasm_arm(
+            0xFFE0_FC00U,
+            opcode,
+            @graft.quote! { $mn_lit + $rs_fn(rm) + ", " + xname(rd) + ", [" + spname(rn) + "]" },
+          ),
+        )
+      }
+      _ =>
+        raise fail_isa(
+          "@isa_gen.a64_table! unknown instruction form '\{form}' on '\{method_name}'",
+          span,
+        )
+    }
+  }
+  let disasm_id = raw_id(disasm_fn_name)
+  items.push(
+    @graft.quote! {
+      fn $disasm_id(
+        word : UInt32,
+        rd : UInt32,
+        rn : UInt32,
+        rm : UInt32,
+        ra : UInt32,
+      ) -> String? {
+        $*(disasm_arms, "\n")
+        ignore(ra)
+        None
+      }
+    },
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="a64_table (\{entries.length() - start_idx} insns, \{disasm_arms.length()} disasm arms)",
+  )
+}
+
+///|
+/// Generates repetitive `aarch64::TextEmitter` GAS formatting methods from a
+/// declarative table.
+#graft.decl_elab("a64_text_table")
+pub fn elab_a64_text_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "a64_text_table")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa("@isa_gen.a64_text_table! requires at least one entry", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let seen : Map[String, Bool] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = form, tail = rhs)) else {
+      raise fail_isa("@isa_gen.a64_text_table! missing ':' in '\{entry}'", span)
+    }
+    let args = split_csv(rhs)
+    if args.length() < 2 {
+      raise fail_isa(
+        "@isa_gen.a64_text_table! entry '\{entry}' expects `method, mnemonic`",
+        span,
+      )
+    }
+    let method_name = args[0]
+    let mn = args[1]
+    if seen.get(method_name) is Some(_) {
+      raise fail_isa(
+        "@isa_gen.a64_text_table! duplicate method '\{method_name}'",
+        span,
+      )
+    }
+    seen[method_name] = true
+    let meth_id = raw_id(method_name)
+    let mn_lit = @elab.Lit::str("\{mn} ")
+    match form {
+      "gpr3" =>
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(
+              self : TextEmitter,
+              rd : Gpr,
+              rn : Gpr,
+              rm : Gpr,
+            ) -> Unit {
+              self.line($mn_lit + rd.name() + ", " + rn.name() + ", " + rm.name())
+            }
+          },
+        )
+      "gpr2_imm" =>
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(
+              self : TextEmitter,
+              rd : Gpr,
+              rn : Gpr,
+              imm : Int32,
+            ) -> Unit {
+              self.line($mn_lit + rd.name() + ", " + rn.name() + ", #" + imm.to_string())
+            }
+          },
+        )
+      "gpr2_bf" =>
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(
+              self : TextEmitter,
+              rd : Gpr,
+              rn : Gpr,
+              lsb : Int32,
+              width : Int32,
+            ) -> Unit {
+              self.line($mn_lit + rd.name() + ", " + rn.name() + ", #" + lsb.to_string() + ", #" + width.to_string())
+            }
+          },
+        )
+      "gpr_lbl" =>
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(self : TextEmitter, rt : Gpr, label : String) -> Unit {
+              self.line($mn_lit + rt.name() + ", " + label)
+            }
+          },
+        )
+      "pair_addr" =>
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(
+              self : TextEmitter,
+              rt1 : Gpr,
+              rt2 : Gpr,
+              addr : Addr,
+            ) -> Unit {
+              self.line($mn_lit + rt1.name() + ", " + rt2.name() + ", " + fmt_addr(addr))
+            }
+          },
+        )
+      "fpr3" =>
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(
+              self : TextEmitter,
+              vd : Fpr,
+              vn : Fpr,
+              vm : Fpr,
+            ) -> Unit {
+              self.line($mn_lit + vd.name() + ", " + vn.name() + ", " + vm.name())
+            }
+          },
+        )
+      _ =>
+        raise fail_isa(
+          "@isa_gen.a64_text_table! unknown form '\{form}' on '\{method_name}'",
+          span,
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="a64_text_table (\{entries.length()} methods)",
+  )
+}

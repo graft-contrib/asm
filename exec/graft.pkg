@@ -1,0 +1,5 @@
+mbt_compat = "strict"
+
+uses {
+  "graft-lang/x/fmt/plugin" @fmt,
+}

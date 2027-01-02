@@ -1,0 +1,148 @@
+///|
+/// AArch64 integer register width.
+#derive(Debug, Eq, Hash)
+pub(all) enum Width {
+  W32
+  W64
+}
+
+///|
+/// AArch64 128-bit NEON vector register (`V0..V31`).
+#derive(Debug, Eq, Hash)
+pub struct VReg {
+  index : UInt32
+}
+
+///|
+pub fn VReg::v(index : Int32) -> VReg {
+  { index: index.reinterpret_as_uint() & 31U, }
+}
+
+///|
+pub fn VReg::code(self : VReg) -> UInt32 {
+  self.index & 31U
+}
+
+///|
+pub fn VReg::qname(self : VReg) -> String {
+  @fmt.format!("q{}", self.index & 31U)
+}
+
+///|
+pub fn VReg::b16name(self : VReg) -> String {
+  @fmt.format!("v{}.16b", self.index & 31U)
+}
+
+///|
+pub fn VReg::d2name(self : VReg) -> String {
+  @fmt.format!("v{}.2d", self.index & 31U)
+}
+
+///|
+/// Unified AArch64 memory addressing mode shared by binary and `.S` emitters.
+#derive(Debug, Eq)
+pub(all) enum Addr {
+  Base(Gpr)
+  BaseOff(Gpr, Int32)
+  PreIdx(Gpr, Int32)
+  PostIdx(Gpr, Int32)
+  RegOff(Gpr, Gpr, Int32) // (base, index, lsl shift)
+}
+
+///|
+/// AArch64 64-bit general-purpose register with explicit `Xzr` vs `Sp` distinction.
+#derive(Debug, Eq, Hash)
+pub struct Gpr {
+  index : UInt32 // 0..30 = X0..X30, 31 = Xzr, 32 = Sp
+}
+
+///|
+pub fn Gpr::x(index : Int32) -> Gpr {
+  { index: index.reinterpret_as_uint(), }
+}
+
+///|
+pub fn Gpr::code(self : Gpr) -> UInt32 {
+  if self.index == 32U { 31U } else { self.index }
+}
+
+///|
+pub fn Gpr::is_sp(self : Gpr) -> Bool {
+  self.index == 32U
+}
+
+///|
+pub fn Gpr::is_xzr(self : Gpr) -> Bool {
+  self.index == 31U
+}
+
+///|
+pub fn Gpr::name(self : Gpr) -> String {
+  if self.index == 31U {
+    "xzr"
+  } else if self.index == 32U { "sp" } else { @fmt.format!("x{}", self.index) }
+}
+
+///|
+pub fn Gpr::wname(self : Gpr) -> String {
+  if self.index == 31U {
+    "wzr"
+  } else if self.index == 32U { "wsp" } else { @fmt.format!("w{}", self.index) }
+}
+
+///|
+// Architectural GPR constants x0..x30, xzr, sp generated at compile time.
+const A64GprConsts = @isa_gen.a64_gpr_consts! { 31 }
+
+///|
+/// AArch64 64-bit scalar floating-point register (`D0..D31`).
+#derive(Debug, Eq, Hash)
+pub struct Fpr {
+  index : UInt32
+}
+
+///|
+pub fn Fpr::d(index : Int32) -> Fpr {
+  { index: index.reinterpret_as_uint() & 31U, }
+}
+
+///|
+pub fn Fpr::code(self : Fpr) -> UInt32 {
+  self.index & 31U
+}
+
+///|
+pub fn Fpr::name(self : Fpr) -> String {
+  @fmt.format!("d{}", self.index & 31U)
+}
+
+///|
+/// AArch64 condition codes (`0..15`), generated from one validated table.
+const A64CondTable = @isa_gen.enum_table! {
+  header: Cond, 4, hash+from_code+invert+pub_name;
+  Eq: 0, eq;
+  Ne: 1, ne;
+  Hs: 2, hs;
+  Lo: 3, lo;
+  Mi: 4, mi;
+  Pl: 5, pl;
+  Vs: 6, vs;
+  Vc: 7, vc;
+  Hi: 8, hi;
+  Ls: 9, ls;
+  Ge: 10, ge;
+  Lt: 11, lt;
+  Gt: 12, gt;
+  Le: 13, le;
+  Al: 14, al;
+  Nv: 15, nv;
+}
+
+///|
+/// AArch64 shifted-register shift kind, generated from one validated table.
+const A64ShiftTable = @isa_gen.enum_table! {
+  header: Shift, 2, pub_name;
+  Lsl: 0, lsl;
+  Lsr: 1, lsr;
+  Asr: 2, asr;
+}

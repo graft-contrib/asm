@@ -1,0 +1,15 @@
+import {
+  "graft-contrib/asm",
+}
+
+import {
+  "graft-contrib/asm/aarch64",
+} for "test"
+
+pkgtype(kind: "library")
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "stub.c" ],
+)

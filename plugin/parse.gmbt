@@ -1,0 +1,462 @@
+///|
+priv struct AsmLine {
+  line_no : Int32
+  span : @elab.Span
+  text : String
+}
+
+///|
+priv enum TargetEmitter {
+  Splice(@elab.ExprId)
+  Ident(@elab.Ident)
+}
+
+///|
+fn fail_asm(
+  line : AsmLine,
+  msg : String,
+  note? : String,
+  suggestion? : String,
+) using (isa : String) -> @elab.ElabFail {
+  let base = @elab.Diag::error(
+    "asm/\{isa} line \{line.line_no}: \{msg}",
+    span=line.span,
+  )
+  let with_n = match note {
+    Some(n) => base.with_note(n)
+    None => base
+  }
+  let diag = match suggestion {
+    Some(s) =>
+      with_n.with_suggestion(
+        {
+          message: s,
+          replacement: s,
+          span: line.span,
+          applicability: @elab.SuggestionApplicability::MaybeIncorrect,
+        },
+      )
+    None => with_n
+  }
+  @elab.ElabFail::Failed(diag)
+}
+
+///|
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 0x41 && cu <= 0x5A {
+      sb.write_char((cu + 32).unsafe_to_char())
+    } else {
+      sb.write_char(cu.unsafe_to_char())
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn is_ident_char(cu : Int32) -> Bool {
+  (cu >= 0x61 && cu <= 0x7A) ||
+  (cu >= 0x41 && cu <= 0x5A) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5F ||
+  cu == 0x2E
+}
+
+///|
+fn is_valid_mbt_ident(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  let c0 = s.code_unit_at(0).to_int()
+  let start_ok = (c0 >= 0x61 && c0 <= 0x7A) ||
+    (c0 >= 0x41 && c0 <= 0x5A) ||
+    c0 == 0x5F
+  if !start_ok {
+    return false
+  }
+  for i in 1..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    let ok = (cu >= 0x61 && cu <= 0x7A) ||
+      (cu >= 0x41 && cu <= 0x5A) ||
+      (cu >= 0x30 && cu <= 0x39) ||
+      cu == 0x5F
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Splits tag `parts` (with `splice_count` interstitial splice markers) into
+/// trimmed non-empty `AsmLine`s carrying real `@elab.Span`s from `TextPart::span_of`.
+fn assemble_tag_lines(
+  parts : Array[@elab.TextPart],
+  splice_count : Int,
+) -> Array[AsmLine] {
+  let out : Array[AsmLine] = []
+  let cur = StringBuilder()
+  let mut line_no : Int32 = 1
+  let mut line_span : @elab.Span = @elab.Span::empty()
+  for p_idx, part in parts {
+    let text = part.text
+    let len = text.length()
+    let mut seg_start = 0
+    for i in 0..<len {
+      if text.code_unit_at(i) == 0x0A {
+        let seg = text.clamped_view(start=seg_start, end=i).to_owned()
+        cur.write_string(seg)
+        let sp = part.span_of(seg_start, i)
+        line_span = if line_span.is_empty() { sp } else { line_span.merge(sp) }
+        let stripped = strip_asm_comment(cur.to_string())
+        let trimmed = stripped.trim().to_owned()
+        if !trimmed.is_empty() {
+          out.push({ line_no, span: line_span, text: trimmed, })
+        }
+        cur.reset()
+        line_span = @elab.Span::empty()
+        line_no += 1
+        seg_start = i + 1
+      }
+    }
+    if seg_start < len {
+      let seg = text.clamped_view(start=seg_start, end=len).to_owned()
+      cur.write_string(seg)
+      let sp = part.span_of(seg_start, len)
+      line_span = if line_span.is_empty() { sp } else { line_span.merge(sp) }
+    }
+    if p_idx < splice_count {
+      cur.write_string("__SPLICE_\{p_idx}__")
+    }
+  }
+  let tail = strip_asm_comment(cur.to_string()).trim().to_owned()
+  if !tail.is_empty() {
+    out.push({ line_no, span: line_span, text: tail, })
+  }
+  out
+}
+
+///|
+/// Checks whether `tok` is a splice marker `__SPLICE_<idx>__` and returns its
+/// splice index `0 <= idx < splice_count`.
+fn parse_splice_idx(tok : String, splice_count : Int) -> Int? {
+  let t = tok.trim().to_owned()
+  let inner = if t.has_prefix("#") {
+    t.clamped_view(start=1, end=t.length()).to_owned().trim().to_owned()
+  } else {
+    t
+  }
+  if inner.has_prefix("__SPLICE_") && inner.has_suffix("__") {
+    let idx_s = inner.clamped_view(start=9, end=inner.length() - 2).to_owned()
+    match parse_i64_lit(idx_s) {
+      Some(idx64) =>
+        if idx64 >= 0L && idx64 < splice_count.to_int64() {
+          Some(idx64.to_int())
+        } else {
+          None
+        }
+      None => None
+    }
+  } else {
+    None
+  }
+}
+
+///|
+fn elab_splice_id(
+  ctx : @elab.TermCtx,
+  splices : Array[@elab.Syntax],
+  used : Array[Bool],
+  idx : Int,
+  line : AsmLine,
+  expected? : @elab.Ty,
+) using (isa : String) -> @elab.ExprId raise @elab.ElabFail {
+  if used[idx] {
+    raise fail_asm(line, "duplicate splice #\{idx} in inline assembly")
+  }
+  used[idx] = true
+  let elab = ctx.elab_expr(splices[idx], expected?)
+  elab.id
+}
+
+///|
+fn check_all_splices_used(
+  splices : Array[@elab.Syntax],
+  used : Array[Bool],
+) using (isa : String) -> Unit raise @elab.ElabFail {
+  for i in 0..<splices.length() {
+    if !used[i] {
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "asm/\{isa}: unused splice #\{i} (splices inside comments or ignored operands are not allowed)",
+          span=splices[i].span,
+        ),
+      )
+    }
+  }
+}
+
+///|
+fn finish_asm_block(
+  emitter_pkg : String,
+  emit_ident : @elab.Ident,
+  target_emitter : TargetEmitter?,
+  label_idents : Array[@elab.Ident],
+  stmts : Array[@elab.Quote],
+  isa_label : String,
+) -> @elab.TermOut {
+  let emitter_ty = @elab.Ident::pkg(emitter_pkg, "Emitter")
+  let init_stmt : @elab.Quote = match target_emitter {
+    Some(Splice(expr_id)) =>
+      @graft.quote! { let $emit_ident : $emitter_ty = $expr_id }
+    Some(Ident(id)) => @graft.quote! { let $emit_ident : $emitter_ty = $id }
+    None => @graft.quote! { let $emit_ident = $emitter_ty::new() }
+  }
+  let body_stmts : Array[@elab.Quote] = [init_stmt]
+  for lid in label_idents {
+    body_stmts.push(@graft.quote! { let $lid = $emit_ident.new_label() })
+  }
+  for stmt in stmts {
+    body_stmts.push(stmt)
+  }
+  match target_emitter {
+    Some(_) => {
+      let block = @graft.quote! {
+        {
+          $*(body_stmts, "\n  ")
+        }
+      }
+      @elab.TermOut::quote(
+        block,
+        ty=@elab.Ty::Prim(@elab.PrimTy::Unit),
+        detail="\{isa_label} inline asm (\{stmts.length()} insns -> emitter)",
+      )
+    }
+    None => {
+      body_stmts.push(@graft.quote! { $emit_ident.finish() })
+      let block = @graft.quote! {
+        {
+          $*(body_stmts, "\n  ")
+        }
+      }
+      @elab.TermOut::quote(
+        block,
+        ty=@elab.Ty::Prim(@elab.PrimTy::Bytes),
+        detail="\{isa_label} inline asm (\{stmts.length()} insns)",
+      )
+    }
+  }
+}
+
+///|
+fn strip_asm_comment(line : String) -> String {
+  let len = line.length()
+  for i in 0..<len {
+    let cu = line.code_unit_at(i)
+    if cu == 0x3B {
+      return line.clamped_view(start=0, end=i).to_owned()
+    }
+    if cu == 0x2F && i + 1 < len && line.code_unit_at(i + 1) == 0x2F {
+      return line.clamped_view(start=0, end=i).to_owned()
+    }
+  }
+  line
+}
+
+///|
+/// Splits an instruction line into `#(mn, rest)` (lowercased mnemonic and trimmed operands).
+fn split_mnemonic(text : String) -> #(mn : String, rest : String) {
+  let len = text.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = text.code_unit_at(i)
+    if cu == 0x20 || cu == 0x09 {
+      break
+    }
+    i += 1
+  }
+  let mn = ascii_lower(text.clamped_view(start=0, end=i).to_owned())
+  let rest = if i < len {
+    text.clamped_view(start=i, end=len).to_owned().trim().to_owned()
+  } else {
+    ""
+  }
+  #(mn~, rest~)
+}
+
+///|
+/// Splits comma-separated operands while keeping `[...]` bracket groups intact.
+fn split_operands(rest : String) -> Array[String] {
+  let out : Array[String] = []
+  let trimmed = rest.trim().to_owned()
+  if trimmed.is_empty() {
+    return out
+  }
+  let len = trimmed.length()
+  let mut depth : Int32 = 0
+  let mut start : Int32 = 0
+  for i in 0..<len {
+    let cu = trimmed.code_unit_at(i)
+    if cu == 0x5B {
+      depth += 1
+    } else if cu == 0x5D && depth > 0 {
+      depth -= 1
+    } else if cu == 0x2C && depth == 0 {
+      out.push(trimmed.clamped_view(start~, end=i).to_owned().trim().to_owned())
+      start = i + 1
+    }
+  }
+  out.push(trimmed.clamped_view(start~, end=len).to_owned().trim().to_owned())
+  out
+}
+
+///|
+/// Checks whether a signed 64-bit integer fits in signed 32-bit `Int32` without truncation.
+fn i64_to_i32_checked(v : Int64) -> Int32? {
+  if v < -2_147_483_648L || v > 2_147_483_647L {
+    None
+  } else {
+    Some(v.to_int())
+  }
+}
+
+///|
+/// Parses a signed decimal or hex (`0x...`) integer literal with strict `Int64`
+/// overflow detection, optionally prefixed with `#` (AArch64 immediate syntax).
+fn parse_i64_lit(raw : String) -> Int64? {
+  let mut s = raw.trim().to_owned()
+  if s.has_prefix("#") {
+    s = s.clamped_view(start=1, end=s.length()).to_owned().trim().to_owned()
+  }
+  if s.is_empty() {
+    return None
+  }
+  let mut neg = false
+  if s.has_prefix("-") {
+    neg = true
+    s = s.clamped_view(start=1, end=s.length()).to_owned().trim().to_owned()
+  } else if s.has_prefix("+") {
+    s = s.clamped_view(start=1, end=s.length()).to_owned().trim().to_owned()
+  }
+  if s.is_empty() {
+    return None
+  }
+  if s.has_prefix("0x") || s.has_prefix("0X") {
+    let mut acc : UInt64 = 0UL
+    let mut digits : Int32 = 0
+    for i in 2..<s.length() {
+      let cu = s.code_unit_at(i).to_int()
+      if cu == 0x5F {
+        continue
+      }
+      let d : UInt64 = if cu >= 0x30 && cu <= 0x39 {
+        (cu - 0x30).to_uint64()
+      } else if cu >= 0x61 && cu <= 0x66 {
+        (cu - 0x61 + 10).to_uint64()
+      } else if cu >= 0x41 && cu <= 0x46 {
+        (cu - 0x41 + 10).to_uint64()
+      } else {
+        return None
+      }
+      if digits >= 16 {
+        return None
+      }
+      acc = (acc << 4) | d
+      digits += 1
+    }
+    if digits == 0 {
+      return None
+    }
+    if neg {
+      if acc > 0x8000_0000_0000_0000UL {
+        return None
+      }
+      if acc == 0x8000_0000_0000_0000UL {
+        Some(-9_223_372_036_854_775_808L)
+      } else {
+        Some(-acc.reinterpret_as_int64())
+      }
+    } else {
+      Some(acc.reinterpret_as_int64())
+    }
+  } else {
+    let max_mag : UInt64 = if neg {
+      0x8000_0000_0000_0000UL
+    } else {
+      0x7FFF_FFFF_FFFF_FFFFUL
+    }
+    let mut acc : UInt64 = 0UL
+    let mut digits : Int32 = 0
+    for i in 0..<s.length() {
+      let cu = s.code_unit_at(i).to_int()
+      if cu == 0x5F {
+        continue
+      }
+      if cu < 0x30 || cu > 0x39 {
+        return None
+      }
+      let d = (cu - 0x30).to_uint64()
+      if acc > (max_mag - d) / 10UL {
+        return None
+      }
+      acc = acc * 10UL + d
+      digits += 1
+    }
+    if digits == 0 {
+      return None
+    }
+    if neg {
+      if acc == 0x8000_0000_0000_0000UL {
+        Some(-9_223_372_036_854_775_808L)
+      } else {
+        Some(-acc.reinterpret_as_int64())
+      }
+    } else {
+      Some(acc.reinterpret_as_int64())
+    }
+  }
+}
+
+///|
+/// Validates a label identifier and injectively mangles it into a collision-free
+/// local MoonBit variable name (`_` -> `_u`, `.` -> `_d`).
+fn label_var_name(lbl : String) -> String? {
+  let s = lbl.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let sb = StringBuilder()
+  sb.write_string("__lbl_")
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if !is_ident_char(cu) {
+      return None
+    }
+    if cu == 0x5F {
+      sb.write_string("_u")
+    } else if cu == 0x2E {
+      sb.write_string("_d")
+    } else {
+      sb.write_char(cu.unsafe_to_char())
+    }
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// Checks if a line is a label definition `<name>:` and returns `<name>`.
+fn parse_label_def(text : String) -> String? {
+  if !text.has_suffix(":") {
+    return None
+  }
+  let name = text.clamped_view(
+    start=0,
+    end=text.length() - 1,
+  ).to_owned().trim().to_owned()
+  if name.is_empty() || name.contains(" ") || name.contains("\t") {
+    return None
+  }
+  Some(name)
+}

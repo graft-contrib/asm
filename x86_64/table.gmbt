@@ -1,0 +1,88 @@
+///|
+// Declarative single-source x86-64 ISA encoder table.
+// Validates opcode bytes (0x00..=0xFF), ModRM /ext (0..=7), and SSE prefixes
+// at compile time via `asm/internal/macros` (`@isa_gen.x64_table!`).
+const X64IsaTable = @isa_gen.x64_table! {
+  // 64-bit Integer ALU (register-register & register-immediate)
+  alu64_rr: add_rr, 0x01;
+  alu64_rr: sub_rr, 0x29;
+  alu64_rr: and_rr, 0x21;
+  alu64_rr: or_rr, 0x09;
+  alu64_rr: xor_rr, 0x31;
+  alu64_rr: cmp_rr, 0x39, lhs, rhs;
+  alu64_rr: test_rr, 0x85, lhs, rhs;
+  alu64_ri: add_ri, 0;
+  alu64_ri: or_ri, 1;
+  alu64_ri: and_ri, 4;
+  alu64_ri: sub_ri, 5;
+  alu64_ri: xor_ri, 6;
+  alu64_ri: cmp_ri, 7, lhs;
+
+  // 32-bit Integer ALU
+  alu32_rr: mov32_rr, 0x89;
+  alu32_rr: add32_rr, 0x01;
+  alu32_rr: sub32_rr, 0x29;
+  alu32_rr: cmp32_rr, 0x39, lhs, rhs;
+  alu32_ri: and32_ri, 4;
+  alu32_ri: cmp32_ri, 7, lhs;
+
+  // Shifts & Rotates (CL and imm8, 64-bit and 32-bit)
+  shift64_cl: shl_cl, 4;
+  shift64_cl: shr_cl, 5;
+  shift64_cl: sar_cl, 7;
+  shift64_ri: rol_ri, 0;
+  shift64_ri: ror_ri, 1;
+  shift64_ri: shl_ri, 4;
+  shift64_ri: shr_ri, 5;
+  shift64_ri: sar_ri, 7;
+  shift32_ri: shl32_ri, 4;
+  shift32_ri: shr32_ri, 5;
+  shift32_ri: sar32_ri, 7;
+
+  // Unary F7 & Bit-Count (BMI1/LZCNT/POPCNT)
+  unary64_f7: not_r, 2;
+  unary64_f7: neg_r, 3;
+  unary64_f7: idiv_r, 7, divisor;
+  bitcnt64_f3: tzcnt_rr, 0xBC;
+  bitcnt64_f3: lzcnt_rr, 0xBD;
+  bitcnt64_f3: popcnt_rr, 0xB8;
+
+  // SSE2 Scalar Double & 128-bit Integer SIMD
+  sse_rr: movsd_rr, 0xF2, 0x10;
+  sse_rr: andpd, 0x66, 0x54;
+  sse_rr: addsd, 0xF2, 0x58;
+  sse_rr: subsd, 0xF2, 0x5C;
+  sse_rr: mulsd, 0xF2, 0x59;
+  sse_rr: divsd, 0xF2, 0x5E;
+  sse_rr: sqrtsd, 0xF2, 0x51;
+  sse_rr: xorpd, 0x66, 0x57;
+  sse_rr: ucomisd, 0x66, 0x2E, lhs, rhs;
+  sse_rr: pcmpeqb, 0x66, 0x74;
+  sse_rr: pxor, 0x66, 0xEF;
+  sse_rr: por, 0x66, 0xEB;
+  sse_rr: pand, 0x66, 0xDB;
+  sse_rr: paddb, 0x66, 0xFC;
+
+  // Memory Load / Store Forms
+  mem_rm: mov_rm, 1, 0, 0x8B, 0, Gpr;
+  mem_mr: mov_mr, 1, 0, 0x89, 0, Gpr;
+  mem_rm: mov32_rm, 0, 0, 0x8B, 0, Gpr;
+  mem_mr: mov32_mr, 0, 0, 0x89, 0, Gpr;
+  mem_rm: lea, 1, 0, 0x8D, 0, Gpr;
+  mem_rm: movsxd_rm, 1, 0, 0x63, 0, Gpr;
+  mem_rm: movzx_rm8, 1, 0, 0x0F, 0xB6, Gpr;
+  mem_rm: movzx_rm16, 0, 0, 0x0F, 0xB7, Gpr;
+  mem_rm: movsx_rm8, 1, 0, 0x0F, 0xBE, Gpr;
+  mem_rm: movsx_rm16, 1, 0, 0x0F, 0xBF, Gpr;
+  mem_rm: movsd_rm, 0, 0xF2, 0x0F, 0x10, Xmm;
+  mem_mr: movsd_mr, 0, 0xF2, 0x0F, 0x11, Xmm;
+  mem_rm: movdqu_rm, 0, 0xF3, 0x0F, 0x6F, Xmm;
+  mem_mr: movdqu_mr, 0, 0xF3, 0x0F, 0x7F, Xmm;
+
+  // Fixed-Byte Control & System Instructions
+  fixed_bytes: cqo, 0x48, 0x99;
+  fixed_bytes: ret, 0xC3;
+  fixed_bytes: nop, 0x90;
+  fixed_bytes: nop5, 0x0F, 0x1F, 0x44, 0x00, 0x00;
+  fixed_bytes: int3, 0xCC;
+}

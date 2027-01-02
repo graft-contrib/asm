@@ -1,0 +1,184 @@
+///|
+/// Opaque symbolic branch/address target managed by a `LabelTable`.
+#derive(Debug, Eq, Hash)
+pub struct Label {
+  id : Int32
+}
+
+///|
+/// Relocation encoding format for deferred label fixups.
+#derive(Debug, Eq)
+pub(all) enum FixupKind {
+  /// AArch64 `B` / `BL`: signed 26-bit word offset (`imm26 << 0`, +-128 MB).
+  Arm64Branch26
+  /// AArch64 `B.cond` / `CBZ` / `CBNZ`: signed 19-bit word offset (`imm19 << 5`, +-1 MB).
+  Arm64CondBranch19
+  /// AArch64 `TBZ` / `TBNZ`: signed 14-bit word offset (`imm14 << 5`, +-32 KB).
+  Arm64Tbz14
+  /// AArch64 `ADR`: signed 21-bit byte offset (`immlo` at 30:29, `immhi` at 23:5, +-1 MB).
+  Arm64Adr21
+  /// AArch64 `LDR Xt, #imm19`: signed 19-bit word offset (`imm19 << 5`, +-1 MB).
+  Arm64LdrLit19
+  /// x86-64 relative 32-bit displacement measured from `offset + 4`.
+  X86Rel32
+  /// x86-64 relative 8-bit displacement measured from `offset + 1`.
+  X86Rel8
+}
+
+///|
+/// Internal named-tuple fixup record (erases to flat `(Int32, Label, FixupKind)` in `.mbt`).
+type FixupEntry = #(offset : Int32, target : Label, kind : FixupKind)
+
+///|
+/// Tracks label definitions and patches deferred jump/address relocations.
+struct LabelTable {
+  offsets : Array[Int32]
+  fixups : Array[FixupEntry]
+}
+
+///|
+pub fn LabelTable::new() -> LabelTable {
+  { offsets: [], fixups: [], }
+}
+
+///|
+pub fn LabelTable::clear(self : LabelTable) -> Unit {
+  self.offsets.clear()
+  self.fixups.clear()
+}
+
+///|
+pub fn LabelTable::new_label(self : LabelTable) -> Label {
+  let id = self.offsets.length()
+  self.offsets.push(-1)
+  Label::{ id, }
+}
+
+///|
+pub fn LabelTable::bind(
+  self : LabelTable,
+  label : Label,
+  offset : Int32,
+) -> Unit raise AsmError {
+  if label.id < 0 || label.id >= self.offsets.length() {
+    raise InvalidOperand("label id out of range")
+  }
+  if self.offsets[label.id] != -1 {
+    raise DuplicateLabel(label.id)
+  }
+  self.offsets[label.id] = offset
+}
+
+///|
+pub fn LabelTable::label_offset(self : LabelTable, label : Label) -> Int32? {
+  if label.id < 0 || label.id >= self.offsets.length() {
+    return None
+  }
+  let off = self.offsets[label.id]
+  if off < 0 { None } else { Some(off) }
+}
+
+///|
+pub fn LabelTable::add_fixup(
+  self : LabelTable,
+  offset : Int32,
+  label : Label,
+  kind : FixupKind,
+) -> Unit {
+  self.fixups.push(#(offset = offset, target = label, kind = kind))
+}
+
+///|
+// Compile-time bitfield-validated signed word-displacement patchers.
+const FixupPatchers = @isa_gen.fixup_patchers! {
+  patch_arm64_b26: 26, 0, 0xFC00_0000;
+  patch_arm64_b19: 19, 5, 0xFF00_001F;
+  patch_arm64_tbz14: 14, 5, 0xFFF8_001F;
+}
+
+///|
+/// Resolves every recorded fixup in `buf` with strict range and alignment checks.
+pub fn LabelTable::resolve(
+  self : LabelTable,
+  buf : CodeBuf,
+) -> Unit raise AsmError {
+  for i in 0..<self.fixups.length() {
+    let fx : #(
+      offset : Int32,
+      target : Label,
+      kind : FixupKind,
+    ) = self.fixups[i]
+    let #(offset~, target~, kind~) = fx
+    if target.id < 0 || target.id >= self.offsets.length() {
+      raise UnboundLabel(target.id)
+    }
+    let target_off = self.offsets[target.id]
+    if target_off < 0 {
+      raise UnboundLabel(target.id)
+    }
+    match kind {
+      Arm64Branch26 => patch_arm64_b26(buf, offset, target_off)
+      Arm64CondBranch19 | Arm64LdrLit19 =>
+        patch_arm64_b19(buf, offset, target_off)
+      Arm64Tbz14 => patch_arm64_tbz14(buf, offset, target_off)
+      Arm64Adr21 => {
+        let byte_delta = target_off - offset
+        if byte_delta < -1_048_576 || byte_delta > 1_048_575 {
+          raise BranchOutOfRange(offset)
+        }
+        let u : UInt32 = byte_delta.reinterpret_as_uint()
+        let immlo : UInt32 = u & 0x3U
+        let immhi : UInt32 = (u >> 2) & 0x7_FFFFU
+        let word = buf.get_u32_le(offset) & 0x9F00_001FU
+        buf.patch_u32_le(offset, word | (immlo << 29) | (immhi << 5))
+      }
+      X86Rel32 => {
+        let rel = target_off - (offset + 4)
+        buf.patch_u32_le(offset, rel.reinterpret_as_uint())
+      }
+      X86Rel8 => {
+        let rel = target_off - (offset + 1)
+        if rel < -128 || rel > 127 {
+          raise BranchOutOfRange(offset)
+        }
+        buf.patch_u8(offset, (rel & 0xFF).to_byte())
+      }
+    }
+  }
+  self.fixups.clear()
+}
+
+// Ambient LabelTable emitter context (`using (buf : CodeBuf, labels : LabelTable)`)
+
+///|
+/// Allocates a fresh unbound `Label` in the ambient `LabelTable`.
+pub fn fresh_label() using (labels : LabelTable) -> Label {
+  labels.new_label()
+}
+
+///|
+/// Binds `label` to the current byte offset of the ambient `CodeBuf`.
+pub fn bind_here(label : Label) using (
+  buf : CodeBuf,
+  labels : LabelTable,
+) -> Unit raise AsmError {
+  labels.bind(label, buf.pos())
+}
+
+///|
+/// Records a deferred branch/address fixup at the ambient `CodeBuf`'s current offset.
+pub fn record_fixup(label : Label, kind : FixupKind) using (
+  buf : CodeBuf,
+  labels : LabelTable,
+) -> Unit {
+  labels.add_fixup(buf.pos(), label, kind)
+}
+
+///|
+/// Resolves all deferred fixups in the ambient `LabelTable` against the ambient `CodeBuf`.
+pub fn resolve_labels() using (
+  buf : CodeBuf,
+  labels : LabelTable,
+) -> Unit raise AsmError {
+  labels.resolve(buf)
+}

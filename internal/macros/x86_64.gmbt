@@ -1,0 +1,644 @@
+///|
+fn strip_suffix_str(s : String, suf : String) -> String {
+  if s.has_suffix(suf) {
+    s.clamped_view(start=0, end=s.length() - suf.length()).to_owned()
+  } else {
+    s
+  }
+}
+
+///|
+fn build_x64_disasm_arm(code : UInt32, mn : String) -> @elab.Quote {
+  let code_i : Int32 = code.reinterpret_as_int()
+  let mn_lit = @elab.Lit::str(mn)
+  @graft.quote! { $code_i => Some($mn_lit) }
+}
+
+///|
+fn emit_x64_lookup_fn(
+  items : Array[@elab.Quote],
+  fn_name : String,
+  param_name : String,
+  arms : Array[@elab.Quote],
+  extra_arm? : (Int32, String),
+) -> Unit {
+  let all_arms : Array[@elab.Quote] = []
+  for arm in arms {
+    all_arms.push(arm)
+  }
+  if extra_arm is Some((code, mn)) {
+    let code_i : Int32 = code
+    let mn_lit = @elab.Lit::str(mn)
+    all_arms.push(@graft.quote! { $code_i => Some($mn_lit) })
+  }
+  let fn_id = raw_id(fn_name)
+  let param_id = raw_id(param_name)
+  items.push(
+    @graft.quote! {
+      fn $fn_id($param_id : Int32) -> String? {
+        match $param_id {
+          $*(all_arms, "\n    ")
+          _ => None
+        }
+      }
+    },
+  )
+}
+
+///|
+/// Declarative single-source x86-64 ISA encoder & disassembler lookup macro.
+///
+/// Validates opcode bytes (`0x00..=0xFF`), ModRM `/ext` digits (`0..=7`),
+/// SSE legacy prefixes (`0x66`/`0xF2`/`0xF3`), duplicate method names, and
+/// opcode/extension collisions at compile time.
+/// Emits both `pub fn Emitter::<method>(...)` encoders AND single-source
+/// package-internal `disasm_x64_*` mnemonic lookup tables.
+#graft.decl_elab("x64_table")
+pub fn elab_x64_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "x64_table")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa("@isa_gen.x64_table! requires at least one entry", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let seen : Map[String, Bool] = Map([])
+  let alu64_rr_arms : Array[@elab.Quote] = []
+  let seen_alu64_rr : Map[UInt32, String] = Map([])
+  let alu64_ri_arms : Array[@elab.Quote] = []
+  let seen_alu64_ri : Map[UInt32, String] = Map([])
+  let seen_alu32_rr : Map[UInt32, String] = Map([])
+  let seen_alu32_ri : Map[UInt32, String] = Map([])
+  let shift_cl_arms : Array[@elab.Quote] = []
+  let seen_shift_cl : Map[UInt32, String] = Map([])
+  let shift_ri_arms : Array[@elab.Quote] = []
+  let seen_shift_ri : Map[UInt32, String] = Map([])
+  let seen_shift32_ri : Map[UInt32, String] = Map([])
+  let unary_f7_arms : Array[@elab.Quote] = []
+  let seen_unary_f7 : Map[UInt32, String] = Map([])
+  let bitcnt_f3_arms : Array[@elab.Quote] = []
+  let seen_bitcnt_f3 : Map[UInt32, String] = Map([])
+  let sse_f2_arms : Array[@elab.Quote] = []
+  let sse_66_arms : Array[@elab.Quote] = []
+  let seen_sse : Map[UInt32, String] = Map([])
+  let fixed1_arms : Array[@elab.Quote] = []
+  let seen_fixed1 : Map[UInt32, String] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = form, tail = rhs)) else {
+      raise fail_isa(
+        "@isa_gen.x64_table! missing ':' in entry '\{entry}'",
+        span,
+      )
+    }
+    let args = split_csv(rhs)
+    if args.length() < 2 {
+      raise fail_isa(
+        "@isa_gen.x64_table! entry '\{entry}' requires method and opcode args",
+        span,
+      )
+    }
+    let method_name = args[0]
+    if seen.get(method_name) is Some(_) {
+      raise fail_isa(
+        "@isa_gen.x64_table! duplicate Emitter method '\{method_name}'",
+        span,
+      )
+    }
+    seen[method_name] = true
+    let meth_id = raw_id(method_name)
+    let asm_err = asm_id("AsmError")
+    match form {
+      "alu64_rr" => {
+        guard parse_u32_lit(args[1]) is Some(op) && op <= 0xFFU else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' invalid opcode byte '\{args[1]}'",
+            span,
+          )
+        }
+        if seen_alu64_rr.get(op) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! alu64_rr opcode \{fmt_byte_hex(op)} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_alu64_rr[op] = method_name
+        let mn = strip_suffix_str(method_name, "_rr")
+        alu64_rr_arms.push(build_x64_disasm_arm(op, mn))
+        let p0 = raw_id(if args.length() >= 3 { args[2] } else { "dst" })
+        let p1 = raw_id(if args.length() >= 4 { args[3] } else { "src" })
+        let op_b : Int32 = op.reinterpret_as_int()
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, $p0 : Gpr, $p1 : Gpr) -> Unit {
+              self.alu_rr($op_b, $p0, $p1)
+            }
+          },
+        )
+      }
+      "alu64_ri" => {
+        guard parse_u32_lit(args[1]) is Some(ext) && ext <= 7U else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' ModRM /ext '\{args[1]}' out of range 0..=7",
+            span,
+          )
+        }
+        if seen_alu64_ri.get(ext) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! alu64_ri /ext \{ext} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_alu64_ri[ext] = method_name
+        let mn = strip_suffix_str(method_name, "_ri")
+        alu64_ri_arms.push(build_x64_disasm_arm(ext, mn))
+        let p0 = raw_id(if args.length() >= 3 { args[2] } else { "dst" })
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, $p0 : Gpr, imm : Int32) -> Unit {
+              self.alu_ri($ext, $p0, imm)
+            }
+          },
+        )
+      }
+      "alu32_rr" => {
+        guard parse_u32_lit(args[1]) is Some(op) && op <= 0xFFU else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' invalid 32-bit opcode byte '\{args[1]}'",
+            span,
+          )
+        }
+        if seen_alu32_rr.get(op) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! alu32_rr opcode \{fmt_byte_hex(op)} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_alu32_rr[op] = method_name
+        let p0 = raw_id(if args.length() >= 3 { args[2] } else { "dst" })
+        let p1 = raw_id(if args.length() >= 4 { args[3] } else { "src" })
+        let op_b : Int32 = op.reinterpret_as_int()
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, $p0 : Gpr, $p1 : Gpr) -> Unit {
+              self.emit_rex(false, $p1.is_ext(), false, $p0.is_ext())
+              self.buf.emit_u8($op_b)
+              self.emit_modrm_rr($p1.low(), $p0.low())
+            }
+          },
+        )
+      }
+      "alu32_ri" => {
+        guard parse_u32_lit(args[1]) is Some(ext) && ext <= 7U else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' ModRM /ext '\{args[1]}' out of range 0..=7",
+            span,
+          )
+        }
+        if seen_alu32_ri.get(ext) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! alu32_ri /ext \{ext} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_alu32_ri[ext] = method_name
+        let p0 = raw_id(if args.length() >= 3 { args[2] } else { "dst" })
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, $p0 : Gpr, imm : Int32) -> Unit {
+              self.emit_rex(false, false, false, $p0.is_ext())
+              if imm >= -128 && imm <= 127 {
+                self.buf.emit_u8(0x83)
+                self.emit_modrm_rr($ext, $p0.low())
+                self.buf.emit_u8((imm & 0xFF).to_byte())
+              } else {
+                self.buf.emit_u8(0x81)
+                self.emit_modrm_rr($ext, $p0.low())
+                self.buf.emit_i32_le(imm)
+              }
+            }
+          },
+        )
+      }
+      "shift64_cl" => {
+        guard parse_u32_lit(args[1]) is Some(ext) && ext <= 7U else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' shift ModRM /ext '\{args[1]}' out of range 0..=7",
+            span,
+          )
+        }
+        if seen_shift_cl.get(ext) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! shift64_cl /ext \{ext} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_shift_cl[ext] = method_name
+        let mn = strip_suffix_str(method_name, "_cl")
+        shift_cl_arms.push(build_x64_disasm_arm(ext, mn))
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, dst : Gpr) -> Unit {
+              self.emit_rex(true, false, false, dst.is_ext())
+              self.buf.emit_u8(0xD3)
+              self.emit_modrm_rr($ext, dst.low())
+            }
+          },
+        )
+      }
+      "shift64_ri" | "shift32_ri" => {
+        guard parse_u32_lit(args[1]) is Some(ext) && ext <= 7U else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' shift ModRM /ext '\{args[1]}' out of range 0..=7",
+            span,
+          )
+        }
+        if form == "shift64_ri" {
+          if seen_shift_ri.get(ext) is Some(prev) {
+            raise fail_isa(
+              "@isa_gen.x64_table! shift64_ri /ext \{ext} collision between '\{method_name}' and '\{prev}'",
+              span,
+            )
+          }
+          seen_shift_ri[ext] = method_name
+          let mn = strip_suffix_str(method_name, "_ri")
+          shift_ri_arms.push(build_x64_disasm_arm(ext, mn))
+        } else {
+          if seen_shift32_ri.get(ext) is Some(prev) {
+            raise fail_isa(
+              "@isa_gen.x64_table! shift32_ri /ext \{ext} collision between '\{method_name}' and '\{prev}'",
+              span,
+            )
+          }
+          seen_shift32_ri[ext] = method_name
+        }
+        let rex_w : Bool = form == "shift64_ri"
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, dst : Gpr, imm : Byte) -> Unit {
+              self.emit_rex($rex_w, false, false, dst.is_ext())
+              self.buf.emit_u8(0xC1)
+              self.emit_modrm_rr($ext, dst.low())
+              self.buf.emit_u8(imm)
+            }
+          },
+        )
+      }
+      "unary64_f7" => {
+        guard parse_u32_lit(args[1]) is Some(ext) && ext <= 7U else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' F7 ModRM /ext '\{args[1]}' out of range 0..=7",
+            span,
+          )
+        }
+        if seen_unary_f7.get(ext) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! unary64_f7 /ext \{ext} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_unary_f7[ext] = method_name
+        let mn = strip_suffix_str(method_name, "_r")
+        unary_f7_arms.push(build_x64_disasm_arm(ext, mn))
+        let p0 = raw_id(if args.length() >= 3 { args[2] } else { "dst" })
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, $p0 : Gpr) -> Unit {
+              self.emit_rex(true, false, false, $p0.is_ext())
+              self.buf.emit_u8(0xF7)
+              self.emit_modrm_rr($ext, $p0.low())
+            }
+          },
+        )
+      }
+      "bitcnt64_f3" => {
+        guard parse_u32_lit(args[1]) is Some(op2) && op2 <= 0xFFU else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' invalid F3 0F opcode '\{args[1]}'",
+            span,
+          )
+        }
+        if seen_bitcnt_f3.get(op2) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! bitcnt64_f3 opcode \{fmt_byte_hex(op2)} collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_bitcnt_f3[op2] = method_name
+        let mn = strip_suffix_str(method_name, "_rr")
+        bitcnt_f3_arms.push(build_x64_disasm_arm(op2, mn))
+        let op2_b : Int32 = op2.reinterpret_as_int()
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, dst : Gpr, src : Gpr) -> Unit {
+              self.buf.emit_u8(0xF3)
+              self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+              self.buf.emit_u8(0x0F)
+              self.buf.emit_u8($op2_b)
+              self.emit_modrm_rr(dst.low(), src.low())
+            }
+          },
+        )
+      }
+      "sse_rr" => {
+        if args.length() < 3 {
+          raise fail_isa(
+            "@isa_gen.x64_table! sse_rr '\{method_name}' expects `method, prefix, op`",
+            span,
+          )
+        }
+        guard parse_u32_lit(args[1]) is Some(pfx) &&
+          (pfx == 0x66U || pfx == 0xF2U || pfx == 0xF3U) else {
+          raise fail_isa(
+            "@isa_gen.x64_table! sse_rr '\{method_name}' invalid SSE prefix '\{args[1]}' (expected 0x66, 0xF2, or 0xF3)",
+            span,
+          )
+        }
+        guard parse_u32_lit(args[2]) is Some(op) && op <= 0xFFU else {
+          raise fail_isa(
+            "@isa_gen.x64_table! sse_rr '\{method_name}' invalid opcode byte '\{args[2]}'",
+            span,
+          )
+        }
+        let sse_key = (pfx << 8) | op
+        if seen_sse.get(sse_key) is Some(prev) {
+          raise fail_isa(
+            "@isa_gen.x64_table! sse_rr (\{fmt_byte_hex(pfx)}, \{fmt_byte_hex(op)}) collision between '\{method_name}' and '\{prev}'",
+            span,
+          )
+        }
+        seen_sse[sse_key] = method_name
+        if method_name != "movsd_rr" {
+          if pfx == 0xF2U {
+            sse_f2_arms.push(build_x64_disasm_arm(op, method_name))
+          } else if pfx == 0x66U {
+            sse_66_arms.push(build_x64_disasm_arm(op, method_name))
+          }
+        }
+        let p0 = raw_id(if args.length() >= 4 { args[3] } else { "dst" })
+        let p1 = raw_id(if args.length() >= 5 { args[4] } else { "src" })
+        let pfx_b : Int32 = pfx.reinterpret_as_int()
+        let op_b : Int32 = op.reinterpret_as_int()
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter, $p0 : Xmm, $p1 : Xmm) -> Unit {
+              self.sse_rr($pfx_b, $op_b, $p0, $p1)
+            }
+          },
+        )
+      }
+      "mem_rm" | "mem_mr" => {
+        if args.length() != 6 {
+          raise fail_isa(
+            "@isa_gen.x64_table! \{form} '\{method_name}' expects `method, rex_w, prefix, op1, op2, reg_ty`",
+            span,
+          )
+        }
+        let rex_w : Bool = match args[1] {
+          "1" | "true" => true
+          "0" | "false" => false
+          _ =>
+            raise fail_isa(
+              "@isa_gen.x64_table! '\{method_name}' rex_w must be 0 or 1",
+              span,
+            )
+        }
+        guard parse_u32_lit(args[2]) is Some(pfx) &&
+          (pfx == 0U || pfx == 0x66U || pfx == 0xF2U || pfx == 0xF3U) else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' invalid prefix '\{args[2]}'",
+            span,
+          )
+        }
+        guard parse_u32_lit(args[3]) is Some(op1) && op1 <= 0xFFU else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' invalid op1 '\{args[3]}'",
+            span,
+          )
+        }
+        guard parse_u32_lit(args[4]) is Some(op2) && op2 <= 0xFFU else {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' invalid op2 '\{args[4]}'",
+            span,
+          )
+        }
+        let reg_ty_s = args[5]
+        if reg_ty_s != "Gpr" && reg_ty_s != "Xmm" {
+          raise fail_isa(
+            "@isa_gen.x64_table! '\{method_name}' reg_ty must be Gpr or Xmm",
+            span,
+          )
+        }
+        let reg_ty = raw_id(reg_ty_s)
+        let reg_param = raw_id(if form == "mem_rm" { "dst" } else { "src" })
+        let op1_b : Int32 = op1.reinterpret_as_int()
+        let body_stmts : Array[@elab.Quote] = []
+        if pfx != 0U {
+          let pfx_b : Int32 = pfx.reinterpret_as_int()
+          body_stmts.push(@graft.quote! { self.buf.emit_u8($pfx_b) })
+        }
+        body_stmts.push(@graft.quote! { let (x, b) = mem_rex_xb(mem) })
+        body_stmts.push(
+          @graft.quote! { self.emit_rex($rex_w, $reg_param.is_ext(), x, b) },
+        )
+        body_stmts.push(@graft.quote! { self.buf.emit_u8($op1_b) })
+        if op2 != 0U {
+          let op2_b : Int32 = op2.reinterpret_as_int()
+          body_stmts.push(@graft.quote! { self.buf.emit_u8($op2_b) })
+        }
+        body_stmts.push(
+          @graft.quote! { self.emit_modrm_mem($reg_param.low(), mem) },
+        )
+        items.push(
+          if form == "mem_rm" {
+            @graft.quote! {
+              pub fn Emitter::$meth_id(
+                self : Emitter,
+                dst : $reg_ty,
+                mem : Mem,
+              ) -> Unit raise $asm_err {
+                $*(body_stmts, "\n  ")
+              }
+            }
+          } else {
+            @graft.quote! {
+              pub fn Emitter::$meth_id(
+                self : Emitter,
+                mem : Mem,
+                src : $reg_ty,
+              ) -> Unit raise $asm_err {
+                $*(body_stmts, "\n  ")
+              }
+            }
+          },
+        )
+      }
+      "fixed_bytes" => {
+        let parsed_bytes : Array[UInt32] = []
+        for i in 1..<args.length() {
+          guard parse_u32_lit(args[i]) is Some(b) && b <= 0xFFU else {
+            raise fail_isa(
+              "@isa_gen.x64_table! fixed_bytes '\{method_name}' invalid byte '\{args[i]}'",
+              span,
+            )
+          }
+          parsed_bytes.push(b)
+        }
+        if parsed_bytes.length() == 1 {
+          let b0 = parsed_bytes[0]
+          if seen_fixed1.get(b0) is Some(prev) {
+            raise fail_isa(
+              "@isa_gen.x64_table! fixed_bytes opcode \{fmt_byte_hex(b0)} collision between '\{method_name}' and '\{prev}'",
+              span,
+            )
+          }
+          seen_fixed1[b0] = method_name
+          fixed1_arms.push(build_x64_disasm_arm(b0, method_name))
+        }
+        let byte_stmts : Array[@elab.Quote] = []
+        for b in parsed_bytes {
+          let b_i : Int32 = b.reinterpret_as_int()
+          byte_stmts.push(@graft.quote! { self.buf.emit_u8($b_i) })
+        }
+        items.push(
+          @graft.quote! {
+            pub fn Emitter::$meth_id(self : Emitter) -> Unit {
+              $*(byte_stmts, "\n  ")
+            }
+          },
+        )
+      }
+      _ =>
+        raise fail_isa(
+          "@isa_gen.x64_table! unknown form '\{form}' on '\{method_name}'",
+          span,
+        )
+    }
+  }
+  emit_x64_lookup_fn(
+    items,
+    "disasm_x64_alu_rr",
+    "op",
+    alu64_rr_arms,
+    extra_arm=(0x89, "mov"),
+  )
+  emit_x64_lookup_fn(items, "disasm_x64_alu_ri", "ext", alu64_ri_arms)
+  emit_x64_lookup_fn(items, "disasm_x64_shift_cl", "ext", shift_cl_arms)
+  emit_x64_lookup_fn(items, "disasm_x64_shift_ri", "ext", shift_ri_arms)
+  emit_x64_lookup_fn(items, "disasm_x64_unary_f7", "ext", unary_f7_arms)
+  emit_x64_lookup_fn(items, "disasm_x64_bitcnt_f3", "op2", bitcnt_f3_arms)
+  items.push(
+    @graft.quote! {
+      fn disasm_x64_sse_rr(has_66 : Bool, has_f2 : Bool, op2 : Int32) -> String? {
+        if has_f2 {
+          match op2 {
+            $*(sse_f2_arms, "\n      ")
+            _ => None
+          }
+        } else if has_66 {
+          match op2 {
+            $*(sse_66_arms, "\n      ")
+            _ => None
+          }
+        } else {
+          None
+        }
+      }
+    },
+  )
+  emit_x64_lookup_fn(
+    items,
+    "disasm_x64_fixed1",
+    "op",
+    fixed1_arms,
+    extra_arm=(0x99, "cqo"),
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="x64_table (\{entries.length()} encoders + 8 single-source disasm lookup tables)",
+  )
+}
+
+///|
+/// Generates repetitive `x86_64::TextEmitter` AT&T GAS formatting methods.
+#graft.decl_elab("x64_text_table")
+pub fn elab_x64_text_table(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  let (raw_body, span) = require_const_body(site, "x64_text_table")
+  let entries = parse_entries(raw_body)
+  if entries.is_empty() {
+    raise fail_isa("@isa_gen.x64_text_table! requires at least one entry", span)
+  }
+  let items : Array[@elab.Quote] = []
+  let seen : Map[String, Bool] = Map([])
+  for entry in entries {
+    guard split_colon(entry) is Some(#(head = form, tail = rhs)) else {
+      raise fail_isa("@isa_gen.x64_text_table! missing ':' in '\{entry}'", span)
+    }
+    let args = split_csv(rhs)
+    if args.length() < 2 {
+      raise fail_isa(
+        "@isa_gen.x64_text_table! entry '\{entry}' expects `method, mnemonic`",
+        span,
+      )
+    }
+    let method_name = args[0]
+    let mn = args[1]
+    if seen.get(method_name) is Some(_) {
+      raise fail_isa(
+        "@isa_gen.x64_text_table! duplicate method '\{method_name}'",
+        span,
+      )
+    }
+    seen[method_name] = true
+    let meth_id = raw_id(method_name)
+    match form {
+      "gpr1" => {
+        let mn_lit = @elab.Lit::str("\{mn} %")
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(self : TextEmitter, r : Gpr) -> Unit {
+              self.line($mn_lit + r.name())
+            }
+          },
+        )
+      }
+      "gpr2" => {
+        let p0 = raw_id(if args.length() >= 3 { args[2] } else { "src" })
+        let p1 = raw_id(if args.length() >= 4 { args[3] } else { "dst" })
+        let mn_lit = @elab.Lit::str("\{mn} %")
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(self : TextEmitter, $p0 : Gpr, $p1 : Gpr) -> Unit {
+              self.line($mn_lit + $p0.name() + ", %" + $p1.name())
+            }
+          },
+        )
+      }
+      "sym1" => {
+        let mn_lit = @elab.Lit::str("\{mn} ")
+        items.push(
+          @graft.quote! {
+            pub fn TextEmitter::$meth_id(self : TextEmitter, sym : String) -> Unit {
+              self.line($mn_lit + sym)
+            }
+          },
+        )
+      }
+      _ =>
+        raise fail_isa(
+          "@isa_gen.x64_text_table! unknown form '\{form}' on '\{method_name}'",
+          span,
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="x64_text_table (\{entries.length()} methods)",
+  )
+}

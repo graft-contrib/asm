@@ -1,0 +1,551 @@
+///|
+/// x86-64 machine-code emitter backed by `@asm.CodeBuf`, `@asm.LabelTable`,
+/// and `@asm.RelocTable`.
+pub struct Emitter {
+  buf : @asm.CodeBuf
+  labels : @asm.LabelTable
+  relocs : @asm.RelocTable
+}
+
+///|
+pub fn Emitter::new(capacity~ : Int32 = 512) -> Emitter {
+  {
+    buf: @asm.CodeBuf::new(capacity~),
+    labels: @asm.LabelTable::new(),
+    relocs: @asm.RelocTable::new(),
+  }
+}
+
+///|
+pub fn Emitter::pos(self : Emitter) -> Int32 {
+  self.buf.pos()
+}
+
+///|
+pub fn Emitter::new_label(self : Emitter) -> @asm.Label {
+  self.labels.new_label()
+}
+
+///|
+pub fn Emitter::bind(
+  self : Emitter,
+  label : @asm.Label,
+) -> Unit raise @asm.AsmError {
+  self.labels.bind(label, self.buf.pos())
+}
+
+///|
+pub fn Emitter::align(self : Emitter, align : Int32) -> Unit {
+  self.buf.align_to(align, 0x90)
+}
+
+///|
+pub fn Emitter::finish(self : Emitter) -> Bytes raise @asm.AsmError {
+  self.labels.resolve(self.buf)
+  self.buf.to_bytes()
+}
+
+///|
+fn emit_rex_raw(w : Bool, r : Bool, x : Bool, b : Bool) using (
+  buf : @asm.CodeBuf,
+) -> Unit {
+  let mut v : UInt32 = 0x40U
+  if w {
+    v = v | 8U
+  }
+  if r {
+    v = v | 4U
+  }
+  if x {
+    v = v | 2U
+  }
+  if b {
+    v = v | 1U
+  }
+  if v != 0x40U {
+    @asm.emit_u8(v.to_byte())
+  }
+}
+
+///|
+fn Emitter::emit_rex(
+  self : Emitter,
+  w : Bool,
+  r : Bool,
+  x : Bool,
+  b : Bool,
+) -> Unit {
+  given buf : @asm.CodeBuf = self.buf
+  emit_rex_raw(w, r, x, b)
+}
+
+///|
+fn Emitter::emit_modrm_rr(self : Emitter, reg : UInt32, rm : UInt32) -> Unit {
+  given buf : @asm.CodeBuf = self.buf
+  @asm.emit_u8((0xC0U | ((reg & 7U) << 3) | (rm & 7U)).to_byte())
+}
+
+///|
+fn scale_bits(scale : Int32) -> UInt32 raise @asm.AsmError {
+  match scale {
+    1 => 0U
+    2 => 1U
+    4 => 2U
+    8 => 3U
+    _ =>
+      raise @asm.InvalidOperand(
+        @fmt.format!("SIB scale must be 1, 2, 4, or 8, got {}", scale),
+      )
+  }
+}
+
+///|
+fn mem_rex_flags(mem : Mem) -> #(x : Bool, b : Bool) {
+  match mem {
+    BaseDisp(base, _) => #(x = false, b = base.is_ext())
+    BaseIndexScaleDisp(base, index, _, _) =>
+      #(x = index.is_ext(), b = base.is_ext())
+    RipRel(_) => #(x = false, b = false)
+  }
+}
+
+///|
+fn mem_rex_xb(mem : Mem) -> (Bool, Bool) {
+  let #(x~, b~) = mem_rex_flags(mem)
+  (x, b)
+}
+
+///|
+fn emit_disp_mode(
+  rfield : UInt32,
+  rm : UInt32,
+  disp : Int32,
+  sib : Byte?,
+) using (buf : @asm.CodeBuf) -> Unit {
+  if disp == 0 && rm != 5U {
+    @asm.emit_u8((rfield | rm).to_byte())
+    match sib {
+      Some(s) => @asm.emit_u8(s)
+      None => ()
+    }
+  } else if disp >= -128 && disp <= 127 {
+    @asm.emit_u8((0x40U | rfield | rm).to_byte())
+    match sib {
+      Some(s) => @asm.emit_u8(s)
+      None => ()
+    }
+    @asm.emit_u8((disp & 0xFF).to_byte())
+  } else {
+    @asm.emit_u8((0x80U | rfield | rm).to_byte())
+    match sib {
+      Some(s) => @asm.emit_u8(s)
+      None => ()
+    }
+    @asm.emit_i32_le(disp)
+  }
+}
+
+///|
+fn Emitter::emit_modrm_mem(
+  self : Emitter,
+  reg_low : UInt32,
+  mem : Mem,
+) -> Unit raise @asm.AsmError {
+  given buf : @asm.CodeBuf = self.buf
+  let rfield = (reg_low & 7U) << 3
+  match mem {
+    RipRel(disp) => {
+      @asm.emit_u8((rfield | 5U).to_byte())
+      @asm.emit_i32_le(disp)
+    }
+    BaseDisp(base, disp) => {
+      let bl = base.low()
+      let sib : Byte? = if bl == 4U { Some(0x24) } else { None }
+      emit_disp_mode(rfield, bl, disp, sib)
+    }
+    BaseIndexScaleDisp(base, index, scale, disp) => {
+      if index.code() == 4U {
+        raise @asm.InvalidOperand("rsp cannot be used as SIB index register")
+      }
+      let sb = scale_bits(scale)
+      let sib = ((sb << 6) | (index.low() << 3) | base.low()).to_byte()
+      if disp == 0 && base.low() != 5U {
+        @asm.emit_u8((rfield | 4U).to_byte())
+        @asm.emit_u8(sib)
+      } else if disp >= -128 && disp <= 127 {
+        @asm.emit_u8((0x40U | rfield | 4U).to_byte())
+        @asm.emit_u8(sib)
+        @asm.emit_u8((disp & 0xFF).to_byte())
+      } else {
+        @asm.emit_u8((0x80U | rfield | 4U).to_byte())
+        @asm.emit_u8(sib)
+        @asm.emit_i32_le(disp)
+      }
+    }
+  }
+}
+
+///|
+fn Emitter::alu_rr(self : Emitter, op : Byte, dst : Gpr, src : Gpr) -> Unit {
+  self.emit_rex(true, src.is_ext(), false, dst.is_ext())
+  self.buf.emit_u8(op)
+  self.emit_modrm_rr(src.low(), dst.low())
+}
+
+///|
+fn Emitter::alu_ri(
+  self : Emitter,
+  ext : UInt32,
+  dst : Gpr,
+  imm : Int32,
+) -> Unit {
+  self.emit_rex(true, false, false, dst.is_ext())
+  if imm >= -128 && imm <= 127 {
+    self.buf.emit_u8(0x83)
+    self.emit_modrm_rr(ext, dst.low())
+    self.buf.emit_u8((imm & 0xFF).to_byte())
+  } else {
+    self.buf.emit_u8(0x81)
+    self.emit_modrm_rr(ext, dst.low())
+    self.buf.emit_i32_le(imm)
+  }
+}
+
+///|
+fn Emitter::sse_rr(
+  self : Emitter,
+  prefix : Byte,
+  op : Byte,
+  dst : Xmm,
+  src : Xmm,
+) -> Unit {
+  self.buf.emit_u8(prefix)
+  self.emit_rex(false, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(op)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+// Variable-Length Moves, Stack, Branches, Relocations & Special Encodings
+
+///|
+pub fn Emitter::mov_rr(self : Emitter, dst : Gpr, src : Gpr) -> Unit {
+  self.alu_rr(0x89, dst, src)
+}
+
+///|
+pub fn Emitter::mov_ri64(self : Emitter, dst : Gpr, imm : Int64) -> Unit {
+  if imm >= 0L && imm <= 0xFFFF_FFFFL {
+    self.emit_rex(false, false, false, dst.is_ext())
+    self.buf.emit_u8((0xB8U | dst.low()).to_byte())
+    self.buf.emit_u32_le(imm.to_uint())
+  } else if imm >= -2_147_483_648L && imm <= 2_147_483_647L {
+    self.emit_rex(true, false, false, dst.is_ext())
+    self.buf.emit_u8(0xC7)
+    self.emit_modrm_rr(0U, dst.low())
+    self.buf.emit_i32_le(imm.to_int())
+  } else {
+    self.emit_rex(true, false, false, dst.is_ext())
+    self.buf.emit_u8((0xB8U | dst.low()).to_byte())
+    self.buf.emit_u64_le(imm.reinterpret_as_uint64())
+  }
+}
+
+///|
+pub fn Emitter::mov32_ri(self : Emitter, dst : Gpr, imm : Int32) -> Unit {
+  self.emit_rex(false, false, false, dst.is_ext())
+  self.buf.emit_u8((0xB8U + dst.low()).to_byte())
+  self.buf.emit_i32_le(imm)
+}
+
+///|
+pub fn Emitter::movzx_rr8(self : Emitter, dst : Gpr, src : Gpr) -> Unit {
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0xB6)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::movsxd_rr(self : Emitter, dst : Gpr, src : Gpr) -> Unit {
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x63)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::mov_mr8(
+  self : Emitter,
+  mem : Mem,
+  src : Gpr,
+) -> Unit raise @asm.AsmError {
+  let #(x~, b~) = mem_rex_flags(mem)
+  let need_rex = src.is_ext() || src.code() >= 4U || x || b
+  if need_rex {
+    let mut rex : UInt32 = 0x40U
+    if src.is_ext() {
+      rex = rex | 4U
+    }
+    if x {
+      rex = rex | 2U
+    }
+    if b {
+      rex = rex | 1U
+    }
+    self.buf.emit_u8(rex.to_byte())
+  }
+  self.buf.emit_u8(0x88)
+  self.emit_modrm_mem(src.low(), mem)
+}
+
+///|
+pub fn Emitter::push(self : Emitter, reg : Gpr) -> Unit {
+  if reg.is_ext() {
+    self.buf.emit_u8(0x41)
+  }
+  self.buf.emit_u8((0x50U | reg.low()).to_byte())
+}
+
+///|
+pub fn Emitter::pop(self : Emitter, reg : Gpr) -> Unit {
+  if reg.is_ext() {
+    self.buf.emit_u8(0x41)
+  }
+  self.buf.emit_u8((0x58U | reg.low()).to_byte())
+}
+
+///|
+pub fn Emitter::imul_rr(self : Emitter, dst : Gpr, src : Gpr) -> Unit {
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0xAF)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::imul_rri(
+  self : Emitter,
+  dst : Gpr,
+  src : Gpr,
+  imm : Int32,
+) -> Unit {
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  if imm >= -128 && imm <= 127 {
+    self.buf.emit_u8(0x6B)
+    self.emit_modrm_rr(dst.low(), src.low())
+    self.buf.emit_u8((imm & 0xFF).to_byte())
+  } else {
+    self.buf.emit_u8(0x69)
+    self.emit_modrm_rr(dst.low(), src.low())
+    self.buf.emit_i32_le(imm)
+  }
+}
+
+///|
+pub fn Emitter::test_ri(self : Emitter, lhs : Gpr, imm : Int32) -> Unit {
+  self.emit_rex(true, false, false, lhs.is_ext())
+  self.buf.emit_u8(0xF7)
+  self.emit_modrm_rr(0U, lhs.low())
+  self.buf.emit_i32_le(imm)
+}
+
+///|
+pub fn Emitter::cmov(
+  self : Emitter,
+  cond : Cond,
+  dst : Gpr,
+  src : Gpr,
+) -> Unit {
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8((0x40U | cond.code()).to_byte())
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::setcc(self : Emitter, cond : Cond, dst : Gpr) -> Unit {
+  if dst.is_ext() || dst.code() >= 4U {
+    self.emit_rex(false, false, false, dst.is_ext())
+    if dst.code() >= 4U && !dst.is_ext() {
+      self.buf.emit_u8(0x40)
+    }
+  }
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8((0x90U | cond.code()).to_byte())
+  self.emit_modrm_rr(0U, dst.low())
+}
+
+///|
+pub fn Emitter::jmp(self : Emitter, label : @asm.Label) -> Unit {
+  self.buf.emit_u8(0xE9)
+  self.labels.add_fixup(self.buf.pos(), label, .X86Rel32)
+  self.buf.emit_u32_le(0U)
+}
+
+///|
+pub fn Emitter::jcc(self : Emitter, cond : Cond, label : @asm.Label) -> Unit {
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8((0x80U | cond.code()).to_byte())
+  self.labels.add_fixup(self.buf.pos(), label, .X86Rel32)
+  self.buf.emit_u32_le(0U)
+}
+
+///|
+pub fn Emitter::call(self : Emitter, label : @asm.Label) -> Unit {
+  self.buf.emit_u8(0xE8)
+  self.labels.add_fixup(self.buf.pos(), label, .X86Rel32)
+  self.buf.emit_u32_le(0U)
+}
+
+///|
+pub fn Emitter::call_r(self : Emitter, target : Gpr) -> Unit {
+  if target.is_ext() {
+    self.buf.emit_u8(0x41)
+  }
+  self.buf.emit_u8(0xFF)
+  self.emit_modrm_rr(2U, target.low())
+}
+
+///|
+pub fn Emitter::jmp_r(self : Emitter, target : Gpr) -> Unit {
+  if target.is_ext() {
+    self.buf.emit_u8(0x41)
+  }
+  self.buf.emit_u8(0xFF)
+  self.emit_modrm_rr(4U, target.low())
+}
+
+///|
+/// Encodes a signed 32-bit relative displacement word for patching `E9 rel32`.
+pub fn encode_rel32(byte_offset : Int32) -> UInt32 {
+  byte_offset.reinterpret_as_uint()
+}
+
+///|
+/// Encodes a 5-byte `jmp rel32` (`E9 rel32`) instruction targeting `pc + byte_offset`.
+pub fn encode_jmp_rel32(byte_offset : Int32) -> Bytes raise @asm.AsmError {
+  let rel64 = byte_offset.to_int64() - 5L
+  if rel64 < -2_147_483_648L || rel64 > 2_147_483_647L {
+    raise @asm.BranchOutOfRange(byte_offset)
+  }
+  let rel = rel64.to_int().reinterpret_as_uint()
+  Bytes::from_array(
+    [
+      0xE9,
+      (rel & 0xFFU).to_byte(),
+      ((rel >> 8) & 0xFFU).to_byte(),
+      ((rel >> 16) & 0xFFU).to_byte(),
+      ((rel >> 24) & 0xFFU).to_byte(),
+    ],
+  )
+}
+
+///|
+pub fn Emitter::movq_rx(self : Emitter, dst : Xmm, src : Gpr) -> Unit {
+  self.buf.emit_u8(0x66)
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x6E)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::movq_xr(self : Emitter, dst : Gpr, src : Xmm) -> Unit {
+  self.buf.emit_u8(0x66)
+  self.emit_rex(true, src.is_ext(), false, dst.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x7E)
+  self.emit_modrm_rr(src.low(), dst.low())
+}
+
+///|
+pub fn Emitter::movd_rx(self : Emitter, dst : Xmm, src : Gpr) -> Unit {
+  self.buf.emit_u8(0x66)
+  self.emit_rex(false, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x6E)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::movd_xr(self : Emitter, dst : Gpr, src : Xmm) -> Unit {
+  self.buf.emit_u8(0x66)
+  self.emit_rex(false, src.is_ext(), false, dst.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x7E)
+  self.emit_modrm_rr(src.low(), dst.low())
+}
+
+///|
+pub fn Emitter::cvtsi2sd(self : Emitter, dst : Xmm, src : Gpr) -> Unit {
+  self.buf.emit_u8(0xF2)
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x2A)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::cvttsd2si(self : Emitter, dst : Gpr, src : Xmm) -> Unit {
+  self.buf.emit_u8(0xF2)
+  self.emit_rex(true, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x2C)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::roundsd(
+  self : Emitter,
+  dst : Xmm,
+  src : Xmm,
+  mode : Byte,
+) -> Unit {
+  self.buf.emit_u8(0x66)
+  self.emit_rex(false, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0x3A)
+  self.buf.emit_u8(0x0B)
+  self.emit_modrm_rr(dst.low(), src.low())
+  self.buf.emit_u8(mode)
+}
+
+///|
+pub fn Emitter::pmovmskb(self : Emitter, dst : Gpr, src : Xmm) -> Unit {
+  self.buf.emit_u8(0x66)
+  self.emit_rex(false, dst.is_ext(), false, src.is_ext())
+  self.buf.emit_u8(0x0F)
+  self.buf.emit_u8(0xD7)
+  self.emit_modrm_rr(dst.low(), src.low())
+}
+
+///|
+pub fn Emitter::pshufd(
+  self : Emitter,
+  dst : Xmm,
+  src : Xmm,
+  imm : Byte,
+) -> Unit {
+  self.sse_rr(0x66, 0x70, dst, src)
+  self.buf.emit_u8(imm)
+}
+
+///|
+pub fn Emitter::call_extern(self : Emitter, symbol : String) -> Unit {
+  self.buf.emit_u8(0xE8)
+  self.relocs.add(self.buf.pos(), symbol, .X86CallRel32)
+  self.buf.emit_i32_le(0)
+}
+
+///|
+pub fn Emitter::lea_rip_extern(
+  self : Emitter,
+  dst : Gpr,
+  symbol : String,
+) -> Unit {
+  self.emit_rex(true, dst.is_ext(), false, false)
+  self.buf.emit_u8(0x8D)
+  self.buf.emit_u8((0x05U | (dst.low() << 3)).to_byte())
+  self.relocs.add(self.buf.pos(), symbol, .X86RipRel32)
+  self.buf.emit_i32_le(0)
+}

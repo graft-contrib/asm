@@ -1,0 +1,405 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/asm/dsl"
+
+import {
+  "graft-contrib/asm",
+  "graft-contrib/asm/aarch64",
+  "graft-contrib/asm/x86_64",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn a64_add32(Reg[A64, W32], Reg[A64, W32], Reg[A64, W32], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_add64(Reg[A64, W64], Reg[A64, W64], Reg[A64, W64], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_add_imm(Reg[A64, W64], Reg[A64, W64], Int32, @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_alloc_frame16(@aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_alloc_frame32(@aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_b(@asm.Label, @aarch64.Emitter) -> Unit
+
+pub fn a64_b_cond(@aarch64.Cond, @asm.Label, @aarch64.Emitter) -> Unit
+
+pub fn a64_bind(@asm.Label, @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_buf(capacity? : Int32) -> AsmBuf[A64, @aarch64.Emitter]
+
+pub fn a64_buf_fadd(ClassReg[A64, FpClass, W64], ClassReg[A64, FpClass, W64], ClassReg[A64, FpClass, W64], AsmBuf[A64, @aarch64.Emitter]) -> Unit
+
+pub fn a64_buf_finish(AsmBuf[A64, @aarch64.Emitter]) -> Bytes raise @asm.AsmError
+
+pub fn a64_buf_fmul(ClassReg[A64, FpClass, W64], ClassReg[A64, FpClass, W64], ClassReg[A64, FpClass, W64], AsmBuf[A64, @aarch64.Emitter]) -> Unit
+
+pub fn a64_buf_fsqrt(ClassReg[A64, FpClass, W64], ClassReg[A64, FpClass, W64], AsmBuf[A64, @aarch64.Emitter]) -> Unit
+
+pub fn a64_buf_ret(AsmBuf[A64, @aarch64.Emitter]) -> Unit raise @asm.AsmError
+
+pub fn a64_cmp32(Reg[A64, W32], Reg[A64, W32], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_cmp64(Reg[A64, W64], Reg[A64, W64], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_finish(@aarch64.Emitter) -> Bytes raise @asm.AsmError
+
+pub fn a64_fp_raw(ClassReg[A64, FpClass, W64]) -> @aarch64.Fpr
+
+pub fn a64_free_frame16(@aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_free_frame32(@aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_label(@aarch64.Emitter) -> @asm.Label
+
+pub fn a64_lsl32(Reg[A64, W32], Reg[A64, W32], Int32, @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_lsl64(Reg[A64, W64], Reg[A64, W64], Int32, @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_mov32(Reg[A64, W32], Reg[A64, W32], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_mov64(Reg[A64, W64], Reg[A64, W64], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_mov_imm64(Reg[A64, W64], Int64, @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_nop(@aarch64.Emitter) -> Unit
+
+pub fn a64_pos(@aarch64.Emitter) -> Int32
+
+pub fn[W] a64_raw(Reg[A64, W]) -> @aarch64.Gpr
+
+pub fn a64_reg32(Int32) -> Reg[A64, W32] raise @asm.AsmError
+
+pub fn a64_reg64(Int32) -> Reg[A64, W64] raise @asm.AsmError
+
+pub fn a64_ret(@aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_sub32(Reg[A64, W32], Reg[A64, W32], Reg[A64, W32], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn a64_sub64(Reg[A64, W64], Reg[A64, W64], Reg[A64, W64], @aarch64.Emitter) -> Unit raise @asm.AsmError
+
+pub let al : Reg[X64, W8]
+
+pub fn[I, W] as_gpr_class(Reg[I, W]) -> ClassReg[I, GprClass, W]
+
+pub let ax : Reg[X64, W16]
+
+pub let cl : Reg[X64, W8]
+
+pub let d0 : ClassReg[A64, FpClass, W64]
+
+pub let d1 : ClassReg[A64, FpClass, W64]
+
+pub let d2 : ClassReg[A64, FpClass, W64]
+
+pub let d3 : ClassReg[A64, FpClass, W64]
+
+pub fn decode_a64_insns(Bytes) -> Array[(String, Int32, Int32, String)]
+
+pub fn decode_x64_insns(Bytes) -> Array[(String, Int32, Int32, String)]
+
+pub let eax : Reg[X64, W32]
+
+pub let ecx : Reg[X64, W32]
+
+pub let edi : Reg[X64, W32]
+
+pub let edx : Reg[X64, W32]
+
+pub fn emit_sum_loop_a64(Reg[A64, W64], Reg[A64, W64], Reg[A64, W64], Reg[A64, W64]) -> (String, Bytes, Int32, Array[(Int32, String, @asm.RelocKind, Int32)], String) raise @asm.AsmError
+
+pub fn emit_sum_loop_x64(Reg[X64, W64], Reg[X64, W64], Reg[X64, W64], Reg[X64, W64]) -> (String, Bytes, Int32, Array[(Int32, String, @asm.RelocKind, Int32)], String) raise @asm.AsmError
+
+pub let r8 : Reg[X64, W64]
+
+pub let r9 : Reg[X64, W64]
+
+pub let rax : Reg[X64, W64]
+
+pub let rbp : Reg[X64, W64]
+
+pub let rbx : Reg[X64, W64]
+
+pub let rcx : Reg[X64, W64]
+
+pub let rdi : Reg[X64, W64]
+
+pub let rdx : Reg[X64, W64]
+
+pub fn reloc_to_desc(@asm.Reloc) -> (Int32, String, @asm.RelocKind, Int32)
+
+pub let rsi : Reg[X64, W64]
+
+pub let rsp : Reg[X64, W64]
+
+pub fn scale1() -> SibScale[Scale1]
+
+pub fn scale2() -> SibScale[Scale2]
+
+pub fn scale4() -> SibScale[Scale4]
+
+pub fn scale8() -> SibScale[Scale8]
+
+pub fn[S] sib_mem(Reg[X64, W64], SibIndex, SibScale[S], disp? : Int32) -> @x86_64.Mem
+
+pub fn sib_mem4(Reg[X64, W64], SibIndex, SibScale[Scale4], disp? : Int32) -> @x86_64.Mem
+
+pub fn sib_mem8(Reg[X64, W64], SibIndex, SibScale[Scale8], disp? : Int32) -> @x86_64.Mem
+
+pub let sib_rax : SibIndex
+
+pub let sib_rcx : SibIndex
+
+pub let sib_rdi : SibIndex
+
+pub let sib_rdx : SibIndex
+
+pub let sib_rsi : SibIndex
+
+pub fn summarize_unit((String, Bytes, Int32, Array[(Int32, String, @asm.RelocKind, Int32)], String)) -> String
+
+pub fn trunc32_to_8(Reg[X64, W32]) -> Reg[X64, W8]
+
+pub fn[I] trunc64_to_32(Reg[I, W64]) -> Reg[I, W32]
+
+pub fn[T] unwrap_outcome(EmitOutcome[T]) -> T raise @asm.AsmError
+
+pub let w0 : Reg[A64, W32]
+
+pub let w1 : Reg[A64, W32]
+
+pub let w2 : Reg[A64, W32]
+
+pub let w3 : Reg[A64, W32]
+
+pub fn[I] widen32_to_64(Reg[I, W32]) -> Reg[I, W64]
+
+pub fn with_reloc_addend((Int32, String, @asm.RelocKind, Int32), Int32) -> (Int32, String, @asm.RelocKind, Int32)
+
+pub let x0 : Reg[A64, W64]
+
+pub let x1 : Reg[A64, W64]
+
+pub let x16 : Reg[A64, W64]
+
+pub let x17 : Reg[A64, W64]
+
+pub let x2 : Reg[A64, W64]
+
+pub let x29 : Reg[A64, W64]
+
+pub let x3 : Reg[A64, W64]
+
+pub let x30 : Reg[A64, W64]
+
+pub let x4 : Reg[A64, W64]
+
+pub let x5 : Reg[A64, W64]
+
+pub let x6 : Reg[A64, W64]
+
+pub fn x64_add32(Reg[X64, W32], Reg[X64, W32], @x86_64.Emitter) -> Unit
+
+pub fn x64_add64(Reg[X64, W64], Reg[X64, W64], @x86_64.Emitter) -> Unit
+
+pub fn x64_add_imm(Reg[X64, W64], Int32, @x86_64.Emitter) -> Unit
+
+pub fn x64_bind(@asm.Label, @x86_64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn x64_buf(capacity? : Int32) -> AsmBuf[X64, @x86_64.Emitter]
+
+pub fn x64_buf_fadd(ClassReg[X64, FpClass, W64], ClassReg[X64, FpClass, W64], ClassReg[X64, FpClass, W64], AsmBuf[X64, @x86_64.Emitter]) -> Unit
+
+pub fn x64_buf_finish(AsmBuf[X64, @x86_64.Emitter]) -> Bytes raise @asm.AsmError
+
+pub fn x64_buf_fmul(ClassReg[X64, FpClass, W64], ClassReg[X64, FpClass, W64], ClassReg[X64, FpClass, W64], AsmBuf[X64, @x86_64.Emitter]) -> Unit
+
+pub fn x64_buf_fsqrt(ClassReg[X64, FpClass, W64], ClassReg[X64, FpClass, W64], AsmBuf[X64, @x86_64.Emitter]) -> Unit
+
+pub fn x64_buf_movzx8(Reg[X64, W64], Reg[X64, W8], AsmBuf[X64, @x86_64.Emitter]) -> Unit
+
+pub fn x64_buf_ret(AsmBuf[X64, @x86_64.Emitter]) -> Unit
+
+pub fn x64_cmp32(Reg[X64, W32], Reg[X64, W32], @x86_64.Emitter) -> Unit
+
+pub fn x64_cmp64(Reg[X64, W64], Reg[X64, W64], @x86_64.Emitter) -> Unit
+
+pub fn x64_finish(@x86_64.Emitter) -> Bytes raise @asm.AsmError
+
+pub fn x64_fp_raw(ClassReg[X64, FpClass, W64]) -> @x86_64.Xmm
+
+pub fn x64_jcc(@x86_64.Cond, @asm.Label, @x86_64.Emitter) -> Unit
+
+pub fn x64_jmp(@asm.Label, @x86_64.Emitter) -> Unit
+
+pub fn x64_label(@x86_64.Emitter) -> @asm.Label
+
+pub fn x64_load_sib8(Reg[X64, W64], Reg[X64, W64], SibIndex, SibScale[Scale8], Int32, @x86_64.Emitter) -> Unit raise @asm.AsmError
+
+pub fn x64_mov32(Reg[X64, W32], Reg[X64, W32], @x86_64.Emitter) -> Unit
+
+pub fn x64_mov64(Reg[X64, W64], Reg[X64, W64], @x86_64.Emitter) -> Unit
+
+pub fn x64_mov_imm64(Reg[X64, W64], Int64, @x86_64.Emitter) -> Unit
+
+pub fn x64_nop(@x86_64.Emitter) -> Unit
+
+pub fn[W] x64_raw(Reg[X64, W]) -> @x86_64.Gpr
+
+pub fn x64_reg32(Int32) -> Reg[X64, W32] raise @asm.AsmError
+
+pub fn x64_reg64(Int32) -> Reg[X64, W64] raise @asm.AsmError
+
+pub fn x64_ret(@x86_64.Emitter) -> Unit
+
+pub fn x64_shl32(Reg[X64, W32], Byte, @x86_64.Emitter) -> Unit
+
+pub fn x64_shl64(Reg[X64, W64], Byte, @x86_64.Emitter) -> Unit
+
+pub fn x64_sub32(Reg[X64, W32], Reg[X64, W32], @x86_64.Emitter) -> Unit
+
+pub fn x64_sub64(Reg[X64, W64], Reg[X64, W64], @x86_64.Emitter) -> Unit
+
+pub let x7 : Reg[A64, W64]
+
+pub let xmm0 : ClassReg[X64, FpClass, W64]
+
+pub let xmm1 : ClassReg[X64, FpClass, W64]
+
+pub let xmm2 : ClassReg[X64, FpClass, W64]
+
+pub let xmm3 : ClassReg[X64, FpClass, W64]
+
+// Errors
+
+// Types and methods
+#alias(Aarch64)
+#derive(Eq, @debug.Debug)
+pub(all) struct A64 {
+}
+
+pub struct AsmBuf[I, E] {
+  emitter : E
+  _isa : I?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BinOp[R] {
+  dst : R
+  src : R
+}
+pub fn[A, B] BinOp::map_regs(Self[A], (A) -> B) -> Self[B]
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct ClassReg[I, C, W] {
+  index : UInt32
+  _isa : I?
+  _class : C?
+  _width : W?
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum CmpCond {
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  Below
+  AboveEq
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EmitOutcome[T] {
+  Done(T)
+  Fault(String)
+}
+
+#alias(Fp)
+#derive(Eq, @debug.Debug)
+pub(all) struct FpClass {
+}
+
+#alias(Gpr)
+#derive(Eq, @debug.Debug)
+pub(all) struct GprClass {
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct Reg[I, W] {
+  index : UInt32
+  _isa : I?
+  _width : W?
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct Scale1 {
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct Scale2 {
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct Scale4 {
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct Scale8 {
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct SibIndex {
+  gpr : @x86_64.Gpr
+}
+pub fn SibIndex::from_gpr(@x86_64.Gpr) -> Self raise @asm.AsmError
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct SibScale[S] {
+  factor : Int32
+  _tag : S?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TriOp[R] {
+  dst : R
+  lhs : R
+  rhs : R
+}
+pub fn[A, B] TriOp::map_regs(Self[A], (A) -> B) -> Self[B]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct W16 {
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct W32 {
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct W64 {
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct W8 {
+}
+
+#alias(X86_64)
+#derive(Eq, @debug.Debug)
+pub(all) struct X64 {
+}
+
+// Type aliases
+pub type A64Buf = AsmBuf[A64, @aarch64.Emitter]
+
+pub type AsmUnit = (String, Bytes, Int32, Array[(Int32, String, @asm.RelocKind, Int32)], String)
+
+pub type FpReg[I] = ClassReg[I, FpClass, W64]
+
+pub type InsnDesc = (String, Int32, Int32, String)
+
+pub type RelocDesc = (Int32, String, @asm.RelocKind, Int32)
+
+pub type X64Buf = AsmBuf[X64, @x86_64.Emitter]
+
+// Traits

@@ -1,0 +1,113 @@
+///|
+// Single-source declarative relocation kind table validated at compile time
+// (generates `RelocKind`, `name`, `isa`, `patch_bytes`, and `is_pc_relative`).
+const RelocKindTable = @isa_gen.reloc_table! {
+  Arm64Call26: aarch64, 4, pcrel, R_AARCH64_CALL26;
+  Arm64AdrpPage21: aarch64, 4, pcrel, R_AARCH64_ADR_PREL_PG_HI21;
+  Arm64AddLo12: aarch64, 4, abs, R_AARCH64_ADD_ABS_LO12_NC;
+  X86CallRel32: x86_64, 4, pcrel, R_X86_64_PLT32;
+  X86RipRel32: x86_64, 4, pcrel, R_X86_64_PC32;
+  Abs64: any, 8, abs, R_ABS64;
+}
+
+///|
+/// Recorded external symbol relocation entry at byte `offset` in a `CodeBuf`.
+#derive(Debug, Eq)
+pub(all) struct Reloc {
+  offset : Int32
+  symbol : String
+  kind : RelocKind
+  addend : Int32
+}
+
+///|
+pub fn Reloc::new(
+  offset : Int32,
+  symbol : String,
+  kind : RelocKind,
+  addend~ : Int32 = 0,
+) -> Reloc {
+  { offset, symbol, kind, addend, }
+}
+
+///|
+/// Formats a relocation entry as a human-readable linker summary line.
+pub fn Reloc::format_entry(self : Reloc) -> String {
+  if self.addend == 0 {
+    @fmt.format!("@{}: {} {}", self.offset, self.kind.name(), self.symbol)
+  } else if self.addend > 0 {
+    @fmt.format!(
+      "@{}: {} {}+{}",
+      self.offset,
+      self.kind.name(),
+      self.symbol,
+      self.addend,
+    )
+  } else {
+    @fmt.format!(
+      "@{}: {} {}{}",
+      self.offset,
+      self.kind.name(),
+      self.symbol,
+      self.addend,
+    )
+  }
+}
+
+///|
+/// Collects external symbol relocations emitted alongside machine code.
+struct RelocTable {
+  items : Array[Reloc]
+}
+
+///|
+pub fn RelocTable::new() -> RelocTable {
+  { items: [], }
+}
+
+///|
+pub fn RelocTable::clear(self : RelocTable) -> Unit {
+  self.items.clear()
+}
+
+///|
+pub fn RelocTable::add(
+  self : RelocTable,
+  offset : Int32,
+  symbol : String,
+  kind : RelocKind,
+  addend~ : Int32 = 0,
+) -> Unit {
+  self.items.push(Reloc::new(offset, symbol, kind, addend~))
+}
+
+///|
+pub fn RelocTable::length(self : RelocTable) -> Int32 {
+  self.items.length()
+}
+
+///|
+pub fn RelocTable::entries(self : RelocTable) -> Array[Reloc] {
+  self.items.copy()
+}
+
+// Ambient RelocTable emitter context (`using (buf : CodeBuf, relocs : RelocTable)`)
+
+///|
+/// Records an external symbol relocation at the ambient `CodeBuf`'s current offset.
+pub fn record_reloc(symbol : String, kind : RelocKind) using (
+  buf : CodeBuf,
+  relocs : RelocTable,
+) -> Unit {
+  relocs.add(buf.pos(), symbol, kind)
+}
+
+///|
+/// Records an external symbol relocation with an explicit addend at the current offset.
+pub fn record_reloc_with_addend(
+  symbol : String,
+  kind : RelocKind,
+  addend : Int32,
+) using (buf : CodeBuf, relocs : RelocTable) -> Unit {
+  relocs.add(buf.pos(), symbol, kind, addend~)
+}

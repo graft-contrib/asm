@@ -1,0 +1,116 @@
+///|
+// Compile-time bitfield-disjointness-checked codecs for AArch64 immediates:
+// - `fp8`: 8-bit IEEE-754 VFPExpandImm layout (`a:7, b:6, cd:5..4, efgh:3..0`)
+// - `log_imm13`: 13-bit logical bitmask layout (`N:12, immr:11..6, imms:5..0`)
+const A64Fp8Codec = @isa_gen.bitfield_codec! {
+  header: fp8, 8;
+  sign: 7..7;
+  b: 6..6;
+  cd: 5..4;
+  mant: 3..0;
+}
+
+///|
+const A64LogImmCodec = @isa_gen.bitfield_codec! {
+  header: log_imm13, 13;
+  n: 12..12;
+  immr: 11..6;
+  imms: 5..0;
+}
+
+///|
+/// Encodes a 64-bit ARM64 logical bitmask immediate as `(N, immr, imms)`.
+/// Returns `None` for values that cannot be represented (including `0` and `~0`).
+pub fn encode_logical_imm64(val : UInt64) -> (UInt32, UInt32, UInt32)? {
+  match @bounds.encode_logical_imm64(val) {
+    Some((n_bit, immr, imms)) => {
+      let packed = pack_log_imm13(n_bit, immr, imms)
+      Some(unpack_log_imm13(packed))
+    }
+    None => None
+  }
+}
+
+///|
+/// Decodes an ARM64 64-bit logical bitmask immediate `(N, immr, imms)`.
+pub fn decode_logical_imm64(
+  n : UInt32,
+  immr : UInt32,
+  imms : UInt32,
+) -> UInt64 {
+  let comb = (n << 6) | (imms.lnot() & 0x3FU)
+  let mut len : Int32 = 0
+  for i = 6; i >= 0; i = i - 1 {
+    if ((comb >> i) & 1U) != 0U {
+      len = i
+      break
+    }
+  }
+  let esize : Int32 = 1 << len
+  let levels = (esize - 1).reinterpret_as_uint()
+  let s = imms & levels
+  let r = immr & levels
+  let welem = if s.reinterpret_as_int() + 1 >= 64 {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    (1UL << (s.reinterpret_as_int() + 1)) - 1UL
+  }
+  let r_i = r.reinterpret_as_int()
+  let emask = if esize == 64 {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    (1UL << esize) - 1UL
+  }
+  let rotated = if r_i == 0 {
+    welem
+  } else {
+    ((welem >> r_i) | (welem << (esize - r_i))) & emask
+  }
+  let mut out = rotated
+  let mut shift = esize
+  while shift < 64 {
+    out = out | (out << shift)
+    shift = shift << 1
+  }
+  out
+}
+
+///|
+/// Encodes a finite IEEE-754 `Double` into ARM64 8-bit `FMOV` immediate format
+/// (`VFPExpandImm`: `exp[10] = NOT(b)`, `exp[9:2] = Replicate(b, 8)`, `exp[1:0] = cd`).
+/// Returns `None` if the value cannot be represented exactly (`+0.0` uses `FMOV Dd, XZR`).
+pub fn encode_fmov_imm64(val : Double) -> UInt32? {
+  let bits = val.reinterpret_as_uint64()
+  // Fraction bits 47..0 must all be zero.
+  if (bits & 0x0000_FFFF_FFFF_FFFFUL) != 0UL {
+    return None
+  }
+  let sign = ((bits >> 63) & 1UL).to_uint()
+  let exp = ((bits >> 52) & 0x7FFUL).to_int()
+  let mant = ((bits >> 48) & 0xFUL).to_uint()
+  // Representable unbiased exponents: -3..4 (biased 1020..1027).
+  if exp < 1020 || exp > 1027 {
+    return None
+  }
+  let exp3 = (exp - 1020).reinterpret_as_uint()
+  let fields : #(sign : UInt32, b : UInt32, cd : UInt32, mant : UInt32) = #(
+    sign = sign,
+    b = if exp <= 1023 { 1U } else { 0U },
+    cd = exp3 & 0x3U,
+    mant = mant,
+  )
+  let #(sign~, b~, cd~, mant~) = fields
+  Some(pack_fp8(sign, b, cd, mant))
+}
+
+///|
+/// Decodes an ARM64 8-bit `FMOV` immediate back to IEEE-754 `Double`.
+pub fn decode_fmov_imm64(imm8 : UInt32) -> Double {
+  let (sign_u, b, cd_u, mant_u) = unpack_fp8(imm8)
+  let sign = sign_u.to_uint64()
+  let cd = cd_u.to_uint64()
+  let mant = mant_u.to_uint64()
+  let exp = if b != 0U { 1020UL + cd } else { 1024UL + cd }
+  let bits : UInt64 = (sign << 63) | (exp << 52) | (mant << 48)
+  bits.reinterpret_as_double()
+}
